@@ -18,6 +18,7 @@
 pub mod adaptador_sereno;
 pub mod canal;
 pub mod descoberta;
+pub mod omemo;
 pub mod porta;
 pub mod sereno;
 pub mod sessao;
@@ -33,6 +34,7 @@ pub use descoberta::{
     EndpointDescoberto, ErroBusca, ErroDescoberta, FormatoDocumento, PortaBusca, RespostaBusca,
     descobrir_endpoint,
 };
+pub use omemo::{Confianca, DispositivoOmemo, ErroOmemo, Fingerprint, StoreMemoria};
 pub use porta::{ConfigConexao, ErroTransporte, EventoFio, NonzaSm, RetomadaSm, TransporteXmpp};
 pub use sessao_memoria::SessaoMemoria;
 pub use transporte_ws::TransporteWebSocket;
