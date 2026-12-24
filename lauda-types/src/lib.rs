@@ -19,8 +19,8 @@ pub use android_sync::{
     AndroidContactBatch, AndroidMimeType, AndroidRawContactOp, LAUDA_ACCOUNT_TYPE,
 };
 pub use auth::{
-    CreateServiceTokenRequest, CreatedServiceTokenResponse, LoginRequest, ServiceTokenInfo,
-    ServiceTokenScope, TokenResponse,
+    AuthSettingsResponse, CreateServiceTokenRequest, CreatedServiceTokenResponse, LoginRequest,
+    ServiceTokenInfo, ServiceTokenScope, TokenResponse, UpdateAuthSettingsRequest,
 };
 pub use calendar::{
     CalendarError, CalendarEvent, CalendarIntentParser, CalendarReferenceTime, EventAttendee,

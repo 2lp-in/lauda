@@ -17,8 +17,11 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use lauda_server::adapters::auth_providers::AuthService;
 use lauda_server::adapters::http::app_router_with_events_tokens_and_stores;
 use lauda_server::adapters::in_memory::InMemoryMailBackend;
+use lauda_server::adapters::settings_store::SettingsStore;
+use lauda_server::config::AuthConfig;
 use lauda_server::adapters::sqlite_tokens::SqliteServiceTokenStore;
 use lauda_server::dav_stores::resolve_dav_stores;
 use lauda_types::ServiceTokenScope;
@@ -56,13 +59,20 @@ fn app_de_producao(
 ) -> (axum::Router, lauda_server::dav_stores::DavStores) {
     let dav_stores = resolve_dav_stores(Some(maildir)).expect("resolver stores DAV");
     let (events_tx, _) = tokio::sync::broadcast::channel(128);
+    let backend = backend_com_usuario();
+    let auth_service = Arc::new(
+        AuthService::from_config(&AuthConfig::local_default(), backend.clone())
+            .expect("provedor local"),
+    );
     let app = app_router_with_events_tokens_and_stores(
-        backend_com_usuario(),
+        backend,
         "test-secret",
         events_tx,
         tokens_store,
         dav_stores.contacts.clone(),
         dav_stores.calendar.clone(),
+        auth_service,
+        Arc::new(SettingsStore::open_in_memory().expect("settings em memória")),
     );
     (app, dav_stores)
 }

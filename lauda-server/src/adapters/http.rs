@@ -10,10 +10,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use lauda_types::{
-    ComposeForm, ComposeResponse, ContactInfo, CreateServiceTokenRequest,
+    AuthSettingsResponse, ComposeForm, ComposeResponse, ContactInfo, CreateServiceTokenRequest,
     CreatedServiceTokenResponse, Draft, LoginRequest, MailboxInfo, Message, MessageEnvelope,
     ServiceTokenInfo, ServiceTokenScope, ThreadDetail, ThreadSummary, TokenResponse,
+    UpdateAuthSettingsRequest,
 };
+
+use crate::adapters::auth_providers::AuthService;
+use crate::adapters::settings_store::SettingsStore;
+use crate::config::{AuthConfig, AuthMethod};
+use crate::domain::ports::AuthProvider as _;
 use serde::Deserialize;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -36,6 +42,21 @@ pub struct AppState {
     pub push_registry: PushRegistry,
     /// Jobs de aplicação retroativa de regras (lauda#222).
     pub rule_apply_jobs: Arc<RuleApplyRegistry>,
+    /// Serviço de autenticação de pessoas (lauda#219): provedor ativo
+    /// conforme a configuração da instância (local, imap ou ldap).
+    pub auth_service: Arc<AuthService>,
+    /// Configurações persistidas da instância (lauda#219), quando a
+    /// subida abriu a base; sem ela, `/settings/auth` lê mas não grava.
+    pub settings_store: Option<Arc<SettingsStore>>,
+}
+
+/// Serviço de autenticação padrão dos construtores de teste/demo: base
+/// local sobre o backend dado — o comportamento histórico do login.
+fn default_auth_service(backend: &Arc<dyn MailBackend>) -> Arc<AuthService> {
+    Arc::new(
+        AuthService::from_config(&AuthConfig::local_default(), backend.clone())
+            .expect("provedor local sempre constrói"),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -274,10 +295,18 @@ async fn login_handler(
     Json(payload): Json<LoginRequest>,
 ) -> Result<Json<TokenResponse>, (StatusCode, &'static str)> {
     state
-        .backend
+        .auth_service
         .authenticate(&payload.username, &payload.password)
         .await
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "Credenciais inválidas"))?;
+        .map_err(|err| {
+            // Pra quem chama é sempre 401, sem distinguir credencial
+            // errada de provedor caído; internamente o motivo fica no
+            // log (lauda#219, mesma lição do #190).
+            if let crate::domain::ports::AuthError::Unavailable(ref why) = err {
+                tracing::warn!(username = %payload.username, "login sem provedor: {why}");
+            }
+            (StatusCode::UNAUTHORIZED, "Credenciais inválidas")
+        })?;
 
     let expiry_hours = match payload.client_type.as_deref() {
         Some("web") => 12,
@@ -297,6 +326,61 @@ async fn login_handler(
         expires_at,
         username: payload.username,
     }))
+}
+
+fn auth_settings_response(config: &AuthConfig) -> AuthSettingsResponse {
+    AuthSettingsResponse {
+        method: config.method.as_str().to_string(),
+        imap_url: config.imap_url.clone(),
+        smtp_url: config.smtp_url.clone(),
+        ldap_url: config.ldap_url.clone(),
+        ldap_bind_template: config.ldap_bind_template.clone(),
+    }
+}
+
+/// `GET /settings/auth` — a configuração de autenticação viva da
+/// instância (lauda#219). Sem segredo: os métodos externos não guardam
+/// senha e o mapa da base local nunca é devolvido.
+async fn get_auth_settings_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<AuthSettingsResponse>, (StatusCode, String)> {
+    auth.require_scope(ServiceTokenScope::Admin)?;
+    Ok(Json(auth_settings_response(&state.auth_service.config())))
+}
+
+/// `PUT /settings/auth` — troca o método a quente. Configuração
+/// inválida é recusada com o motivo e nada muda; válida, troca o
+/// provedor e persiste — se a persistência falhar, o provedor volta ao
+/// anterior, pra memória e base contarem a mesma história.
+async fn update_auth_settings_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(payload): Json<UpdateAuthSettingsRequest>,
+) -> Result<Json<AuthSettingsResponse>, (StatusCode, String)> {
+    auth.require_scope(ServiceTokenScope::Admin)?;
+    let clean = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    let new_config = AuthConfig {
+        method: AuthMethod::parse(&payload.method)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        imap_url: clean(payload.imap_url),
+        smtp_url: clean(payload.smtp_url),
+        ldap_url: clean(payload.ldap_url),
+        ldap_bind_template: clean(payload.ldap_bind_template),
+    };
+    let previous = state.auth_service.config();
+    state
+        .auth_service
+        .reconfigure(&new_config)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if let Some(store) = &state.settings_store
+        && let Err(e) = store.save_auth_config(&new_config)
+    {
+        let _ = state.auth_service.reconfigure(&previous);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e));
+    }
+    tracing::info!(method = %new_config.method.as_str(), "configuração de autenticação trocada");
+    Ok(Json(auth_settings_response(&new_config)))
 }
 
 async fn create_service_token_handler(
@@ -1040,6 +1124,7 @@ pub fn app_router_with_events_and_tokens(
     service_token_store: Arc<SqliteServiceTokenStore>,
 ) -> Router {
     let push_registry = Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new()));
+    let auth_service = default_auth_service(&backend);
     let state = AppState {
         backend,
         jwt_secret: jwt_secret.into(),
@@ -1049,6 +1134,8 @@ pub fn app_router_with_events_and_tokens(
         service_token_store,
         push_registry,
         rule_apply_jobs: Arc::new(RuleApplyRegistry::new()),
+        auth_service,
+        settings_store: None,
     };
 
     build_router(state)
@@ -1065,6 +1152,8 @@ pub fn app_router_with_events_tokens_and_stores(
     service_token_store: Arc<SqliteServiceTokenStore>,
     contacts_store: Arc<crate::adapters::sqlite_contacts::SqliteContactsStore>,
     calendar_store: Arc<crate::adapters::sqlite_calendar::SqliteCalendarStore>,
+    auth_service: Arc<AuthService>,
+    settings_store: Arc<SettingsStore>,
 ) -> Router {
     let push_registry = Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new()));
     let state = AppState {
@@ -1076,6 +1165,8 @@ pub fn app_router_with_events_tokens_and_stores(
         service_token_store,
         push_registry,
         rule_apply_jobs: Arc::new(RuleApplyRegistry::new()),
+        auth_service,
+        settings_store: Some(settings_store),
     };
 
     build_router(state)
@@ -1088,6 +1179,7 @@ pub fn app_router_with_contacts(
 ) -> Router {
     let (events_tx, _) = tokio::sync::broadcast::channel(128);
     let push_registry = Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new()));
+    let auth_service = default_auth_service(&backend);
     let state = AppState {
         backend,
         jwt_secret: jwt_secret.into(),
@@ -1097,6 +1189,8 @@ pub fn app_router_with_contacts(
         service_token_store: default_service_token_store(),
         push_registry,
         rule_apply_jobs: Arc::new(RuleApplyRegistry::new()),
+        auth_service,
+        settings_store: None,
     };
 
     build_router(state)
@@ -1110,6 +1204,7 @@ pub fn app_router_with_calendar(
 ) -> Router {
     let (events_tx, _) = tokio::sync::broadcast::channel(128);
     let push_registry = Arc::new(tokio::sync::RwLock::new(std::collections::HashSet::new()));
+    let auth_service = default_auth_service(&backend);
     let state = AppState {
         backend,
         jwt_secret: jwt_secret.into(),
@@ -1119,6 +1214,8 @@ pub fn app_router_with_calendar(
         service_token_store: default_service_token_store(),
         push_registry,
         rule_apply_jobs: Arc::new(RuleApplyRegistry::new()),
+        auth_service,
+        settings_store: None,
     };
 
     build_router(state)
@@ -1170,6 +1267,10 @@ fn build_router(state: AppState) -> Router {
     let base = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/auth/login", post(login_handler))
+        .route(
+            "/settings/auth",
+            get(get_auth_settings_handler).put(update_auth_settings_handler),
+        )
         .route(
             "/auth/service-tokens",
             get(list_service_tokens_handler).post(create_service_token_handler),

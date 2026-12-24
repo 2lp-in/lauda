@@ -327,6 +327,6 @@ fn settings_store_persiste_config_de_auth() {
 
     // Sem nada salvo, vale o fallback (ambiente).
     let tmp2 = tempfile::tempdir().unwrap();
-    let store2 = SettingsStore::open(tmp2.path().join("vazia.db")).unwrap();
+    let store2 = SettingsStore::open(&tmp2.path().join("vazia.db")).unwrap();
     assert_eq!(store2.load_auth_config(&fallback), fallback);
 }
