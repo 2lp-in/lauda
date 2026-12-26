@@ -19,6 +19,27 @@ pub enum BackendError {
     Internal(String),
 }
 
+/// Erro de autenticação de pessoa (ticket #219). A borda HTTP colapsa
+/// os dois casos em 401 — sem distinguir credencial errada de provedor
+/// caído pra quem chama —, mas internamente eles são mundos diferentes:
+/// indisponibilidade se registra em log e nunca vira sucesso por outro
+/// método (nada de fallback silencioso).
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("Credenciais inválidas")]
+    InvalidCredentials,
+    #[error("Provedor de autenticação indisponível: {0}")]
+    Unavailable(String),
+}
+
+/// Porta do provedor de autenticação de pessoas (ticket #219): base
+/// local, servidor de e-mail (IMAP/SMTP) ou diretório LDAP, conforme a
+/// configuração da instância. Exatamente um provedor fica ativo por vez.
+#[async_trait]
+pub trait AuthProvider: Send + Sync {
+    async fn authenticate(&self, username: &str, password: &str) -> Result<(), AuthError>;
+}
+
 /// Porta de abstração para o backend de e-mail (Dovecot IMAP / Sendmail ou In-Memory fake).
 #[async_trait]
 pub trait MailBackend: Send + Sync {

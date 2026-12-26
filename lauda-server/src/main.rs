@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
+use lauda_server::adapters::auth_providers::AuthService;
 use lauda_server::adapters::http::app_router_with_events_tokens_and_stores;
+use lauda_server::adapters::settings_store::SettingsStore;
 use lauda_server::adapters::{InMemoryMailBackend, SqliteServiceTokenStore};
+use lauda_server::config::AuthConfig;
 use lauda_types::ServiceTokenScope;
 
 /// Caminho da base de tokens em arquivo, ou `None` quando o store é em memória.
@@ -10,6 +13,24 @@ fn tokens_store_path(maildir_path: Option<&std::path::PathBuf>) -> Option<std::p
         return Some(std::path::PathBuf::from(custom_path));
     }
     maildir_path.map(|dir| dir.join(".lauda_tokens.db"))
+}
+
+/// Caminho da base de configurações da instância (ticket #219):
+/// `.lauda_settings.db` ao lado do Maildir, ou `LAUDA_SETTINGS_DB_PATH`.
+fn settings_store_path(maildir_path: Option<&std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if let Ok(custom_path) = std::env::var("LAUDA_SETTINGS_DB_PATH") {
+        return Some(std::path::PathBuf::from(custom_path));
+    }
+    maildir_path.map(|dir| dir.join(".lauda_settings.db"))
+}
+
+fn resolve_settings_store(maildir_path: Option<&std::path::PathBuf>) -> Arc<SettingsStore> {
+    let store = match settings_store_path(maildir_path) {
+        Some(path) => SettingsStore::open(&path),
+        None => SettingsStore::open_in_memory(),
+    }
+    .expect("Falha ao inicializar a base de configurações");
+    Arc::new(store)
 }
 
 fn resolve_tokens_store(maildir_path: Option<&std::path::PathBuf>) -> Arc<SqliteServiceTokenStore> {
@@ -258,6 +279,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     log_dav_stores_status(&dav_stores);
+    log_dav_stores_status(&dav_stores);
+
+    // Autenticação de pessoas (ticket #219): a configuração do ambiente
+    // é o padrão da subida; a gravada na base de configurações prevalece.
+    // Configuração inválida é falha de boot ruidosa, nunca degradação.
+    let env_auth_config = match AuthConfig::from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("lauda-server: configuração de autenticação inválida: {err}");
+            std::process::exit(1);
+        }
+    };
+    let settings_store = resolve_settings_store(maildir_path.as_ref());
+    let auth_config = settings_store.load_auth_config(&env_auth_config);
+    tracing::info!(
+        "lauda-server: método de autenticação de pessoas: {}",
+        auth_config.method.as_str()
+    );
 
     // Usuários de autenticação por senha (login HTTP e Basic do CardDAV/
     // CalDAV) vêm de LAUDA_BASIC_USERS, nunca de literal no código (ticket
@@ -358,6 +397,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         m
     };
+    let auth_service = match AuthService::from_config(&auth_config, backend.clone()) {
+        Ok(service) => Arc::new(service),
+        Err(err) => {
+            eprintln!("lauda-server: falha ao montar o provedor de autenticação: {err}");
+            std::process::exit(1);
+        }
+    };
+
     let app = app_router_with_events_tokens_and_stores(
         backend,
         jwt_secret,
@@ -365,6 +412,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokens_store,
         dav_stores.contacts.clone(),
         dav_stores.calendar.clone(),
+        auth_service,
+        settings_store,
     );
 
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
