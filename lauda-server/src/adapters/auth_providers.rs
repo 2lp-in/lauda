@@ -74,10 +74,13 @@ pub fn parse_endpoint(url: &str, var: &str) -> Result<Endpoint, String> {
             (h, port)
         }
         None => {
-            let port = port.unwrap_or(match scheme {
-                "imap" => 143,
-                _ => return Err(format!("{var}: porta ausente em '{url}'")),
-            });
+            // Cuidado: `unwrap_or(match ...)` avaliaria o match antes da
+            // hora e recusaria esquemas com porta padrão própria.
+            let port = match port {
+                Some(p) => p,
+                None if scheme == "imap" => 143,
+                None => return Err(format!("{var}: porta ausente em '{url}'")),
+            };
             (host, port)
         }
     };

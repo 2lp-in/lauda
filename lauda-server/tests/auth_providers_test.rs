@@ -330,3 +330,286 @@ fn settings_store_persiste_config_de_auth() {
     let store2 = SettingsStore::open(&tmp2.path().join("vazia.db")).unwrap();
     assert_eq!(store2.load_auth_config(&fallback), fallback);
 }
+
+// ---------------------------------------------------------------------------
+// Rodada de mutação (ph7): testes que matam os sobreviventes dos
+// ajudantes de diálogo e de análise sintática.
+// ---------------------------------------------------------------------------
+
+use lauda_server::adapters::auth_providers::parse_endpoint;
+
+/// Lê uma linha (até o \n) de qualquer fluxo — ajudante dos
+/// servidores falsos desta seção.
+async fn ler_linha<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, out: &mut String) {
+    out.clear();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await.unwrap();
+        assert!(n > 0, "servidor falso: conexão fechada no meio da linha");
+        if byte[0] == b'\n' {
+            break;
+        }
+        out.push(byte[0] as char);
+    }
+}
+
+#[test]
+fn parse_endpoint_esquemas_portas_e_modos() {
+    let e = parse_endpoint("imap://mail.exemplo", "LAUDA_AUTH_IMAP_URL").unwrap();
+    assert_eq!((e.port, e.tls, e.starttls), (143, false, false));
+    let e = parse_endpoint("imaps://mail.exemplo", "LAUDA_AUTH_IMAP_URL").unwrap();
+    assert_eq!((e.port, e.tls, e.starttls), (993, true, false));
+    let e = parse_endpoint("smtp://mail.exemplo", "LAUDA_AUTH_SMTP_URL").unwrap();
+    assert_eq!((e.port, e.tls, e.starttls), (587, false, true));
+    let e = parse_endpoint("smtps://mail.exemplo", "LAUDA_AUTH_SMTP_URL").unwrap();
+    assert_eq!((e.port, e.tls, e.starttls), (465, true, false));
+    let e = parse_endpoint("ldap://dir.exemplo", "LAUDA_AUTH_LDAP_URL").unwrap();
+    assert_eq!((e.port, e.tls, e.starttls), (389, false, false));
+    let e = parse_endpoint("ldaps://dir.exemplo", "LAUDA_AUTH_LDAP_URL").unwrap();
+    assert_eq!((e.port, e.tls, e.starttls), (636, true, false));
+    // Porta explícita vence o padrão do esquema.
+    let e = parse_endpoint("imaps://mail.exemplo:1993", "LAUDA_AUTH_IMAP_URL").unwrap();
+    assert_eq!(e.port, 1993);
+    assert_eq!(e.host, "mail.exemplo");
+}
+
+#[test]
+fn parse_endpoint_rejeita_caminho_e_userinfo() {
+    assert!(parse_endpoint("imap://mail.exemplo/caixa", "LAUDA_AUTH_IMAP_URL").is_err());
+    assert!(parse_endpoint("imap://user@mail.exemplo", "LAUDA_AUTH_IMAP_URL").is_err());
+}
+
+#[tokio::test]
+async fn imap_login_escapa_aspas_e_barra_na_credencial() {
+    // O servidor só responde OK se a linha LOGIN vier com o escape
+    // exato: usuario lu"men e senha sen\ha viram "lu\"men" "sen\\ha".
+    let esperado = "a1 LOGIN \"lu\\\"men\" \"sen\\\\ha\"\r\n".to_string();
+    let (client, server) = tokio::io::duplex(8192);
+    let server_task = tokio::spawn(async move {
+        let mut server = server;
+        server.write_all(b"* OK pronto\r\n").await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = server.read(&mut buf).await.unwrap();
+        let linha = String::from_utf8_lossy(&buf[..n]).to_string();
+        if linha == esperado {
+            server.write_all(b"a1 OK LOGIN feito\r\n").await.unwrap();
+        } else {
+            server.write_all(b"a1 NO escape errado\r\n").await.unwrap();
+        }
+    });
+    let resultado = imap_login(client, "lu\"men", "sen\\ha").await;
+    server_task.await.unwrap();
+    assert!(resultado.is_ok(), "escape errado vira NO: {resultado:?}");
+}
+
+#[tokio::test]
+async fn imap_saudacao_no_limite_da_linha_passa_e_acima_recusa() {
+    // Linha de exatamente 8192 bytes (com o \r) é aceita; o teto só
+    // estoura acima disso.
+    let enchimento = "x".repeat(8186);
+    let saudacao = format!("* OK {enchimento}\r\n");
+    assert_eq!(saudacao.len() - 1, 8192); // sem o \n
+    let (client, server) = tokio::io::duplex(16384);
+    let server_task = tokio::spawn(async move {
+        let mut server = server;
+        server.write_all(saudacao.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        ler_linha(&mut server, &mut line).await;
+        server.write_all(b"a1 OK\r\n").await.unwrap();
+    });
+    assert!(imap_login(client, "lumen", "senha").await.is_ok());
+    server_task.await.unwrap();
+
+    // Acima do teto: erro de indisponibilidade nomeando o limite.
+    let (client, server) = tokio::io::duplex(16384);
+    let server_task = tokio::spawn(async move {
+        let mut server = server;
+        let gigante = format!("* OK {}\r\n", "y".repeat(9000));
+        let _ = server.write_all(gigante.as_bytes()).await;
+    });
+    let err = imap_login(client, "lumen", "senha").await.unwrap_err();
+    server_task.await.unwrap();
+    match err {
+        AuthError::Unavailable(msg) => assert!(msg.contains("8192"), "msg: {msg}"),
+        other => panic!("esperava Unavailable, veio {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn smtp_saudacao_e_respostas_multilinha() {
+    let (client, server) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let mut server = server;
+        server
+            .write_all(b"220-fake em duas linhas\r\n220 pronto\r\n")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        ler_linha(&mut server, &mut line).await; // EHLO
+        server
+            .write_all(b"250-fake\r\n250 AUTH PLAIN\r\n")
+            .await
+            .unwrap();
+        ler_linha(&mut server, &mut line).await; // AUTH PLAIN
+        server.write_all(b"235 feito\r\n").await.unwrap();
+    });
+    smtp_auth_plain(client, "lumen", "senha")
+        .await
+        .expect("multilinha é o formato normal de servidor SMTP");
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn smtp_saudacao_sem_codigo_e_erro_nomeado() {
+    let (client, server) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let mut server = server;
+        server.write_all(b"abcde sem codigo\r\n").await.unwrap();
+    });
+    let err = smtp_auth_plain(client, "lumen", "senha").await.unwrap_err();
+    server_task.await.unwrap();
+    match err {
+        AuthError::Unavailable(msg) => assert!(msg.contains("inesperada"), "msg: {msg}"),
+        other => panic!("esperava Unavailable, veio {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn smtp_ehlo_linha_curta_demais_e_erro() {
+    let (client, server) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let mut server = server;
+        server.write_all(b"220 fake\r\n").await.unwrap();
+        let mut line = String::new();
+        ler_linha(&mut server, &mut line).await; // EHLO
+        server.write_all(b"250\r\n").await.unwrap();
+    });
+    let err = smtp_auth_plain(client, "lumen", "senha").await.unwrap_err();
+    server_task.await.unwrap();
+    assert!(matches!(err, AuthError::Unavailable(_)), "veio {err:?}");
+}
+
+// --- STARTTLS contra um ouvinte TCP de verdade (a função exige TcpStream)
+
+use tokio::net::TcpListener;
+
+async fn servidor_smtp_falso(
+    roteiro: Vec<&'static str>,
+) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        let mut recebidas = Vec::new();
+        let mut linha = String::new();
+        for resposta in roteiro {
+            if !resposta.is_empty() {
+                writer.write_all(resposta.as_bytes()).await.unwrap();
+            }
+            ler_linha(&mut reader, &mut linha).await;
+            recebidas.push(linha.clone());
+        }
+        recebidas
+    });
+    (port, task)
+}
+
+fn provedor_smtp(port: u16) -> AuthService {
+    let config = AuthConfig {
+        method: AuthMethod::Imap,
+        imap_url: None,
+        smtp_url: Some(format!("smtp://127.0.0.1:{port}")),
+        ldap_url: None,
+        ldap_bind_template: None,
+    };
+    AuthService::from_config(&config, backend_com_lumen()).unwrap()
+}
+
+#[tokio::test]
+async fn smtp_starttls_nao_anunciado_recusa_auth_em_claro() {
+    // Roteiro: saudação, EHLO respondido sem STARTTLS; se o cliente
+    // insistir e mandar STARTTLS, o falso responde 454 — o erro tem
+    // que ser o da recusa por não anunciar, não o do 454.
+    let (port, task) = servidor_smtp_falso(vec![
+        "220 fake\r\n",
+        "250 fake\r\n",
+        "454 tarde demais\r\n",
+    ])
+    .await;
+    let err = provedor_smtp(port)
+        .authenticate("lumen", "senha")
+        .await
+        .unwrap_err();
+    let _ = task.await;
+    match err {
+        AuthError::Unavailable(msg) => {
+            assert!(msg.contains("não anuncia STARTTLS"), "msg: {msg}")
+        }
+        other => panic!("esperava Unavailable, veio {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn smtp_saudacao_que_nao_e_220_e_indisponibilidade() {
+    let (port, task) = servidor_smtp_falso(vec!["554 fechado\r\n"]).await;
+    let err = provedor_smtp(port)
+        .authenticate("lumen", "senha")
+        .await
+        .unwrap_err();
+    let _ = task.await;
+    match err {
+        AuthError::Unavailable(msg) => {
+            assert!(msg.contains("saudação SMTP inesperada: 554"), "msg: {msg}")
+        }
+        other => panic!("esperava Unavailable, veio {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn smtp_starttls_recusado_pelo_servidor_e_indisponibilidade() {
+    let (port, task) = servidor_smtp_falso(vec![
+        "220 fake\r\n",
+        "250-STARTTLS\r\n250 fake\r\n",
+        "454 nao vai ter tls\r\n",
+    ])
+    .await;
+    let err = provedor_smtp(port)
+        .authenticate("lumen", "senha")
+        .await
+        .unwrap_err();
+    let _ = task.await;
+    match err {
+        AuthError::Unavailable(msg) => {
+            assert!(msg.contains("STARTTLS recusado com código 454"), "msg: {msg}")
+        }
+        other => panic!("esperava Unavailable, veio {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ldap_bind_longo_usa_comprimento_ber_estendido() {
+    // DN dimensionado pra o conteúdo da mensagem ter exatamente 128
+    // bytes: o comprimento BER tem que ir na forma estendida (0x81);
+    // o servidor falso confere o cabeçalho e só responde sucesso se
+    // ele estiver certo.
+    let dn = format!("uid={}", "u".repeat(107));
+    assert_eq!(dn.len(), 111);
+    let (client, server) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let mut server = server;
+        let mut buf = vec![0u8; 4096];
+        let n = server.read(&mut buf).await.unwrap();
+        let req = &buf[..n];
+        let ok = req.len() == 131 && req[0] == 0x30 && req[1] == 0x81 && req[2] == 128;
+        let resp: &[u8] = if ok { &LDAP_BIND_OK } else { &LDAP_BIND_INVALID };
+        server.write_all(resp).await.unwrap();
+    });
+    let _ = &client;
+    let resultado = ldap_bind(client, &dn, "senha").await;
+    server_task.await.unwrap();
+    assert!(
+        resultado.is_ok(),
+        "cabeçalho BER estendido recusado: {resultado:?}"
+    );
+}
