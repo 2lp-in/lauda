@@ -252,9 +252,7 @@ async fn smtp_read_code<S: AsyncRead + Unpin>(stream: &mut S) -> Result<u16, Aut
     }
 }
 
-async fn smtp_ehlo<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-) -> Result<String, AuthError> {
+async fn smtp_ehlo<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<String, AuthError> {
     stream
         .write_all(b"EHLO lauda\r\n")
         .await
@@ -306,10 +304,8 @@ async fn smtp_auth_dialogue<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     smtp_ehlo(&mut stream).await?;
-    let token = base64::engine::general_purpose::STANDARD.encode(format!(
-        "\0{}\0{}",
-        username, password
-    ));
+    let token =
+        base64::engine::general_purpose::STANDARD.encode(format!("\0{}\0{}", username, password));
     stream
         .write_all(format!("AUTH PLAIN {token}\r\n").as_bytes())
         .await
@@ -460,9 +456,7 @@ fn bind_result_code(message_content: &[u8]) -> Result<u8, AuthError> {
     // messageID INTEGER, depois BindResponse [APPLICATION 1] (0x61),
     // cujo primeiro elemento é o resultCode ENUMERATED (0x0a).
     if message_content.is_empty() || message_content[0] != 0x02 {
-        return Err(AuthError::Unavailable(
-            "resposta LDAP sem messageID".into(),
-        ));
+        return Err(AuthError::Unavailable("resposta LDAP sem messageID".into()));
     }
     let rest = skip_tlv(message_content)?;
     if rest.len() < 2 || rest[0] != 0x61 {
@@ -474,9 +468,7 @@ fn bind_result_code(message_content: &[u8]) -> Result<u8, AuthError> {
     let header = if rest[1] < 0x80 { 2 } else { 3 };
     let inner = &rest[header..];
     if inner.len() < 3 || inner[0] != 0x0a || inner[1] != 1 {
-        return Err(AuthError::Unavailable(
-            "BindResponse sem resultCode".into(),
-        ));
+        return Err(AuthError::Unavailable("BindResponse sem resultCode".into()));
     }
     Ok(inner[2])
 }
@@ -719,10 +711,7 @@ pub struct AuthService {
 }
 
 impl AuthService {
-    pub fn from_config(
-        config: &AuthConfig,
-        backend: Arc<dyn MailBackend>,
-    ) -> Result<Self, String> {
+    pub fn from_config(config: &AuthConfig, backend: Arc<dyn MailBackend>) -> Result<Self, String> {
         let provider = build_provider(config, &backend)?;
         Ok(Self {
             backend,

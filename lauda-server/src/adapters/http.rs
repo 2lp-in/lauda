@@ -361,8 +361,7 @@ async fn update_auth_settings_handler(
     auth.require_scope(ServiceTokenScope::Admin)?;
     let clean = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
     let new_config = AuthConfig {
-        method: AuthMethod::parse(&payload.method)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+        method: AuthMethod::parse(&payload.method).map_err(|e| (StatusCode::BAD_REQUEST, e))?,
         imap_url: clean(payload.imap_url),
         smtp_url: clean(payload.smtp_url),
         ldap_url: clean(payload.ldap_url),
@@ -1145,6 +1144,9 @@ pub fn app_router_with_events_and_tokens(
 /// JWT, `events_tx`, o **store persistente** de tokens de serviço e as stores
 /// de CardDAV/CalDAV abertas — sem trocar o token store pelo de memória,
 /// que é a armadilha do `app_router_with_calendar`.
+// A composição de produção recebe todas as peças de uma vez; agrupar
+// em estrutura esconderia a fiação que o #215/#219 precisam mostrar.
+#[allow(clippy::too_many_arguments)]
 pub fn app_router_with_events_tokens_and_stores(
     backend: Arc<dyn MailBackend>,
     jwt_secret: impl Into<String>,

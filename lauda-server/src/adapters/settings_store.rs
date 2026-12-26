@@ -57,9 +57,11 @@ impl SettingsStore {
 
     pub fn get(&self, key: &str) -> Result<Option<String>, String> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |row| {
-            row.get(0)
-        })
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(|e| format!("ler a configuração '{key}': {e}"))
     }

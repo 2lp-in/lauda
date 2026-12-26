@@ -109,7 +109,9 @@ async fn local_aceita_senha_certa_e_recusa_errada() {
 
 // ---------- Diálogo IMAP ----------
 
-async fn servidor_imap(resposta_login: &'static str) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+async fn servidor_imap(
+    resposta_login: &'static str,
+) -> (DuplexStream, tokio::task::JoinHandle<()>) {
     let (cliente, mut servidor) = tokio::io::duplex(4096);
     let handle = tokio::spawn(async move {
         servidor
@@ -159,9 +161,7 @@ async fn imap_servidor_morto_e_indisponivel() {
 
 // ---------- Diálogo SMTP AUTH ----------
 
-async fn servidor_smtp(
-    resposta_auth: &'static str,
-) -> (DuplexStream, tokio::task::JoinHandle<()>) {
+async fn servidor_smtp(resposta_auth: &'static str) -> (DuplexStream, tokio::task::JoinHandle<()>) {
     let (cliente, mut servidor) = tokio::io::duplex(4096);
     let handle = tokio::spawn(async move {
         servidor.write_all(b"220 falso ESMTP\r\n").await.unwrap();
@@ -531,12 +531,8 @@ async fn smtp_starttls_nao_anunciado_recusa_auth_em_claro() {
     // Roteiro: saudação, EHLO respondido sem STARTTLS; se o cliente
     // insistir e mandar STARTTLS, o falso responde 454 — o erro tem
     // que ser o da recusa por não anunciar, não o do 454.
-    let (port, task) = servidor_smtp_falso(vec![
-        "220 fake\r\n",
-        "250 fake\r\n",
-        "454 tarde demais\r\n",
-    ])
-    .await;
+    let (port, task) =
+        servidor_smtp_falso(vec!["220 fake\r\n", "250 fake\r\n", "454 tarde demais\r\n"]).await;
     let err = provedor_smtp(port)
         .authenticate("lumen", "senha")
         .await
@@ -581,7 +577,10 @@ async fn smtp_starttls_recusado_pelo_servidor_e_indisponibilidade() {
     let _ = task.await;
     match err {
         AuthError::Unavailable(msg) => {
-            assert!(msg.contains("STARTTLS recusado com código 454"), "msg: {msg}")
+            assert!(
+                msg.contains("STARTTLS recusado com código 454"),
+                "msg: {msg}"
+            )
         }
         other => panic!("esperava Unavailable, veio {other:?}"),
     }
@@ -602,7 +601,7 @@ async fn ldap_bind_longo_usa_comprimento_ber_estendido() {
         let n = server.read(&mut buf).await.unwrap();
         let req = &buf[..n];
         let ok = req.len() == 131 && req[0] == 0x30 && req[1] == 0x81 && req[2] == 128;
-        let resp: &[u8] = if ok { &LDAP_BIND_OK } else { &LDAP_BIND_INVALID };
+        let resp: &[u8] = if ok { LDAP_BIND_OK } else { LDAP_BIND_INVALID };
         server.write_all(resp).await.unwrap();
     });
     let _ = &client;
