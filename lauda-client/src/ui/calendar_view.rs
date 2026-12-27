@@ -6,9 +6,9 @@ use lauda_types::calendar::{
 };
 
 use crate::domain::calendar_cache::LocalCalendarCache;
+use crate::domain::navigation::{NavState, Section};
 use crate::domain::session::SessionConfig;
 use crate::domain::time::current_unix_timestamp;
-use crate::ui::state::Screen;
 use lauda_types::contact::ContactEntry;
 
 /// Texto de instrução e sugestão (placeholder) genérico e neutro para o campo Quick-Add.
@@ -185,7 +185,7 @@ fn delete_event_action(mut events: Signal<Vec<CalendarEvent>>, del_uid: &str) {
 }
 
 #[component]
-pub fn CalendarView(mut screen: Signal<Screen>, session: Signal<SessionConfig>) -> Element {
+pub fn CalendarView(mut nav: Signal<NavState>, session: Signal<SessionConfig>) -> Element {
     let mut events = use_signal(Vec::<CalendarEvent>::new);
     let mut is_loading = use_signal(|| true);
     let quick_input = use_signal(String::new);
@@ -309,7 +309,7 @@ pub fn CalendarView(mut screen: Signal<Screen>, session: Signal<SessionConfig>) 
 
                 button {
                     style: "background: #0a0a0a; color: #fff; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 0 #dc143c;",
-                    onclick: move |_| screen.set(Screen::Inbox),
+                    onclick: move |_| nav.write().switch_section(Section::Correio),
                     "← VOLTAR AO CORREIO"
                 }
             }

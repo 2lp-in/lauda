@@ -4,11 +4,12 @@ use lauda_types::contact::ContactEntry;
 use crate::domain::contacts_cache::{
     LocalContactsCache, create_local_contact, format_contact_recipient,
 };
+use crate::domain::navigation::{NavState, Section};
 use crate::domain::session::SessionConfig;
 use crate::ui::state::Screen;
 
 #[component]
-pub fn ContactsView(mut screen: Signal<Screen>, session: Signal<SessionConfig>) -> Element {
+pub fn ContactsView(mut nav: Signal<NavState>, session: Signal<SessionConfig>) -> Element {
     let mut contacts = use_signal(Vec::<ContactEntry>::new);
     let mut is_loading = use_signal(|| true);
     let mut error_msg = use_signal(|| None::<String>);
@@ -92,7 +93,7 @@ pub fn ContactsView(mut screen: Signal<Screen>, session: Signal<SessionConfig>) 
                     style: "display: flex; align-items: center; gap: 0.8rem;",
                     button {
                         style: "background: #fff; color: #0a0a0a; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer;",
-                        onclick: move |_| screen.set(Screen::Inbox),
+                        onclick: move |_| nav.write().switch_section(Section::Correio),
                         "← VOLTAR À CAIXA"
                     }
                     span {
@@ -223,12 +224,16 @@ pub fn ContactsView(mut screen: Signal<Screen>, session: Signal<SessionConfig>) 
                                         style: "display: flex; gap: 0.5rem; align-items: center;",
                                         button {
                                             style: "background: #dc143c; color: #fff; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 0 #0a0a0a;",
-                                            onclick: move |_| screen.set(Screen::Compose {
-                                                reply_to: Some(formatted_recipient.clone()),
-                                                reply_cc: None,
-                                                reply_subject: None,
-                                                initial_body: None,
-                                            }),
+                                            onclick: move |_| {
+                                                let mut n = nav.write();
+                                                n.switch_section(Section::Correio);
+                                                let _ = n.push(Screen::Compose {
+                                                    reply_to: Some(formatted_recipient.clone()),
+                                                    reply_cc: None,
+                                                    reply_subject: None,
+                                                    initial_body: None,
+                                                });
+                                            },
                                             "ESCREVER ✉"
                                         }
                                         button {

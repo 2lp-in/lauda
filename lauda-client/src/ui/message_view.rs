@@ -4,6 +4,7 @@ use lauda_types::{MailboxInfo, Message, MessageEnvelope, ViewMode, message::Sign
 
 use crate::adapters::HttpApiClient;
 use crate::domain::calendar_cache::LocalCalendarCache;
+use crate::domain::navigation::NavState;
 use crate::domain::ports::MailApiClient;
 use crate::domain::session::SessionConfig;
 use crate::domain::view::{
@@ -14,7 +15,7 @@ use crate::ui::state::Screen;
 
 #[component]
 pub fn MessageView(
-    mut screen: Signal<Screen>,
+    mut nav: Signal<NavState>,
     session: Signal<SessionConfig>,
     current_mailbox: Signal<String>,
     mut messages: Signal<Vec<MessageEnvelope>>,
@@ -35,7 +36,7 @@ pub fn MessageView(
                 p { "Nenhuma mensagem carregada." }
                 button {
                     style: "background: #0a0a0a; color: #fff; padding: 0.5rem 1rem; border: none; cursor: pointer;",
-                    onclick: move |_| screen.set(Screen::Inbox),
+                    onclick: move |_| { nav.write().pop(); },
                     "← VOLTAR À CAIXA DE ENTRADA"
                 }
             }
@@ -263,7 +264,7 @@ pub fn MessageView(
                 mb.unread_messages -= 1;
             }
             active_message.set(None);
-            screen.set(Screen::Inbox);
+            nav.write().pop();
 
             // 2. Persistência e enfileiramento offline (Desktop e WASM)
             let mut act_id = format!("{}_{}_{}", box_name, uid, now_unix);
@@ -351,7 +352,7 @@ pub fn MessageView(
                 mb.unread_messages -= 1;
             }
             active_message.set(None);
-            screen.set(Screen::Inbox);
+            nav.write().pop();
 
             // 2. Persistência local e enfileiramento offline (Desktop e WASM)
             let mut act_id = format!("{}_{}_{}", box_name, uid, now_unix);
@@ -463,7 +464,7 @@ pub fn MessageView(
             let mut messages = messages;
             let mut mailboxes = mailboxes;
             let mut active_message = active_message;
-            let mut screen = screen;
+            let mut nav = nav;
             let mut search_envelopes = search_envelopes;
 
             let cache_dir = crate::domain::cache::get_default_cache_dir();
@@ -532,7 +533,7 @@ pub fn MessageView(
                     cached_msg.envelope.is_read = true;
                 }
                 active_message.set(Some(cached_msg));
-                screen.set(Screen::MessageDetail(target_uid));
+                let _ = nav.write().replace_top(Screen::MessageDetail(target_uid));
                 return;
             }
 
@@ -553,7 +554,7 @@ pub fn MessageView(
                             idb_msg.envelope.is_read = true;
                         }
                         active_message.set(Some(idb_msg));
-                        screen.set(Screen::MessageDetail(target_uid));
+                        let _ = nav.write().replace_top(Screen::MessageDetail(target_uid));
                         return;
                     }
                     if let Some(token) = token_opt {
@@ -567,7 +568,7 @@ pub fn MessageView(
                             )
                             .await;
                             active_message.set(Some(msg));
-                            screen.set(Screen::MessageDetail(target_uid));
+                            let _ = nav.write().replace_top(Screen::MessageDetail(target_uid));
                         }
                     }
                 });
@@ -590,7 +591,7 @@ pub fn MessageView(
                         );
                         let _ = cache.save_message(&b_name, &msg);
                         active_message.set(Some(msg));
-                        screen.set(Screen::MessageDetail(target_uid));
+                        let _ = nav.write().replace_top(Screen::MessageDetail(target_uid));
                     }
                 });
             }
@@ -648,7 +649,7 @@ pub fn MessageView(
                             current_view_mode.set(next);
                         }
                         crate::domain::view::ShortcutAction::Reply => {
-                            screen.set(Screen::Compose {
+                            let _ = nav.write().push(Screen::Compose {
                                 reply_to: Some(s_rep.clone()),
                                 reply_cc: None,
                                 reply_subject: Some(sub_rep.clone()),
@@ -656,7 +657,7 @@ pub fn MessageView(
                             });
                         }
                         crate::domain::view::ShortcutAction::ReplyAll => {
-                            screen.set(Screen::Compose {
+                            let _ = nav.write().push(Screen::Compose {
                                 reply_to: Some(s_rep.clone()),
                                 reply_cc: cc_rep.clone(),
                                 reply_subject: Some(sub_rep.clone()),
@@ -664,7 +665,7 @@ pub fn MessageView(
                             });
                         }
                         crate::domain::view::ShortcutAction::Forward => {
-                            screen.set(Screen::Compose {
+                            let _ = nav.write().push(Screen::Compose {
                                 reply_to: None,
                                 reply_cc: None,
                                 reply_subject: Some(sub_fwd.clone()),
@@ -709,7 +710,7 @@ pub fn MessageView(
                                 let mut messages = messages;
                                 let mut active_message = active_message;
                                 let mut mailboxes = mailboxes;
-                                let mut screen = screen;
+                                let mut nav = nav;
                                 spawn(async move {
                                     let client = HttpApiClient::new(s_url);
                                     if client
@@ -722,7 +723,7 @@ pub fn MessageView(
                                         if let Ok(boxes) = client.list_mailboxes(&token).await {
                                             mailboxes.set(boxes);
                                         }
-                                        screen.set(Screen::Inbox);
+                                        nav.write().pop();
                                     }
                                 });
                             }
@@ -738,19 +739,19 @@ pub fn MessageView(
                                 let b_name = current_mailbox.read().clone();
                                 let mut messages = messages;
                                 let mut active_message = active_message;
-                                let mut screen = screen;
+                                let mut nav = nav;
                                 spawn(async move {
                                     let client = HttpApiClient::new(s_url);
                                     if client.delete_message(&token, &b_name, uid).await.is_ok() {
                                         messages.write().retain(|m| m.uid != uid);
                                         active_message.set(None);
-                                        screen.set(Screen::Inbox);
+                                        nav.write().pop();
                                     }
                                 });
                             }
                         }
                         crate::domain::view::ShortcutAction::BackToInbox => {
-                            screen.set(Screen::Inbox);
+                            nav.write().pop();
                         }
                         _ => {}
                     }
@@ -770,7 +771,7 @@ pub fn MessageView(
                     style: "display: flex; gap: 0.5rem; flex-wrap: wrap;",
                     button {
                         style: "background: #fff; color: #0a0a0a; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer;",
-                        onclick: move |_| screen.set(Screen::Inbox),
+                        onclick: move |_| { nav.write().pop(); },
                         "← VOLTAR"
                     }
                     button {
@@ -813,12 +814,12 @@ pub fn MessageView(
                             let s_rep = sender_for_reply.clone();
                             let sub_rep = subject_for_reply.clone();
                             let b_rep = reply_body.clone();
-                            move |_| screen.set(Screen::Compose {
+                            move |_| { let _ = nav.write().push(Screen::Compose {
                                 reply_to: Some(s_rep.clone()),
                                 reply_cc: None,
                                 reply_subject: Some(sub_rep.clone()),
                                 initial_body: Some(b_rep.clone()),
-                            })
+                            }); }
                         },
                         "RESPONDER"
                     }
@@ -829,12 +830,12 @@ pub fn MessageView(
                             let cc_rep = cc_for_reply.clone();
                             let sub_rep = subject_for_reply.clone();
                             let b_rep = reply_body.clone();
-                            move |_| screen.set(Screen::Compose {
+                            move |_| { let _ = nav.write().push(Screen::Compose {
                                 reply_to: Some(s_rep.clone()),
                                 reply_cc: cc_rep.clone(),
                                 reply_subject: Some(sub_rep.clone()),
                                 initial_body: Some(b_rep.clone()),
-                            })
+                            }); }
                         },
                         "RESP. TODOS"
                     }
@@ -843,12 +844,12 @@ pub fn MessageView(
                         onclick: {
                             let sub_fwd = subject_for_forward.clone();
                             let b_fwd = forward_body.clone();
-                            move |_| screen.set(Screen::Compose {
+                            move |_| { let _ = nav.write().push(Screen::Compose {
                                 reply_to: None,
                                 reply_cc: None,
                                 reply_subject: Some(sub_fwd.clone()),
                                 initial_body: Some(b_fwd.clone()),
-                            })
+                            }); }
                         },
                         "ENCAMINHAR"
                     }
@@ -878,7 +879,7 @@ pub fn MessageView(
                             let env = envelope.clone();
                             move |_| {
                                 let predicted = lauda_types::sieve::predict_rule_from_envelope(&env);
-                                screen.set(Screen::Rules {
+                                let _ = nav.write().push(Screen::Rules {
                                     initial_rule: Some(predicted),
                                 });
                             }

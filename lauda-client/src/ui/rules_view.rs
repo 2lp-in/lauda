@@ -5,9 +5,9 @@ use lauda_types::sieve::{
 };
 
 use crate::adapters::HttpApiClient;
+use crate::domain::navigation::NavState;
 use crate::domain::ports::MailApiClient;
 use crate::domain::session::SessionConfig;
-use crate::ui::state::Screen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditorMode {
@@ -18,7 +18,7 @@ pub enum EditorMode {
 
 #[component]
 pub fn RulesView(
-    mut screen: Signal<Screen>,
+    mut nav: Signal<NavState>,
     session: Signal<SessionConfig>,
     initial_rule: Option<SieveRule>,
 ) -> Element {
@@ -211,7 +211,7 @@ pub fn RulesView(
                     style: "display: flex; align-items: center; gap: 0.8rem;",
                     button {
                         style: "background: #0a0a0a; color: #fff; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 0 #dc143c;",
-                        onclick: move |_| screen.set(Screen::Inbox),
+                        onclick: move |_| { nav.write().pop(); },
                         "← VOLTAR"
                     }
                     span {

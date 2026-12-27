@@ -2,13 +2,13 @@ use dioxus::prelude::*;
 use lauda_types::{ComposeForm, MessageEnvelope};
 
 use crate::adapters::HttpApiClient;
+use crate::domain::navigation::NavState;
 use crate::domain::ports::MailApiClient;
 use crate::domain::session::SessionConfig;
-use crate::ui::state::Screen;
 
 #[component]
 pub fn ComposeView(
-    screen: Signal<Screen>,
+    mut nav: Signal<NavState>,
     session: Signal<SessionConfig>,
     reply_to: Option<String>,
     reply_cc: Option<String>,
@@ -108,7 +108,7 @@ pub fn ComposeView(
             }
 
             // Fechar tela de composição imediatamente (Optimistic UI - 0ms de bloqueio)
-            screen.set(Screen::Inbox);
+            nav.write().pop();
 
             // Disparar envio em segundo plano
             if let Some(token) = sess_snapshot.token {
@@ -167,7 +167,7 @@ pub fn ComposeView(
                     style: "display: flex; gap: 0.5rem; flex-wrap: wrap;",
                     button {
                         style: "background: #fff; color: #0a0a0a; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; white-space: nowrap;",
-                        onclick: move |_| screen.set(Screen::Inbox),
+                        onclick: move |_| { nav.write().pop(); },
                         "← CANCELAR"
                     }
                     button {

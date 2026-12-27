@@ -17,8 +17,8 @@ use cochicho_ui::{
 };
 use dioxus::prelude::*;
 
+use crate::domain::navigation::{NavState, Section};
 use crate::domain::session::SessionConfig;
-use crate::ui::state::Screen;
 
 /// A configuração da casca Lauda pro componente. A conta exibida é a
 /// da sessão de demonstração enquanto a prévia durar; com a
@@ -38,7 +38,7 @@ fn config_casca(session: &SessionConfig) -> ConfigCochicho {
 
 /// A view da aba: voltar pra caixa de entrada + o componente.
 #[component]
-pub fn CochichoView(mut screen: Signal<Screen>, session: Signal<SessionConfig>) -> Element {
+pub fn CochichoView(mut nav: Signal<NavState>, session: Signal<SessionConfig>) -> Element {
     let config = config_casca(&session.read());
     // O ponto de integração da descoberta (lauda#279): sem endpoint
     // explícito e sem resultado de descoberta, a resolução nomeia a
@@ -51,7 +51,7 @@ pub fn CochichoView(mut screen: Signal<Screen>, session: Signal<SessionConfig>) 
         div {
             button {
                 style: "background: #fff; color: #0a0a0a; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 0 #0a0a0a; margin-bottom: 1rem;",
-                onclick: move |_| screen.set(Screen::Inbox),
+                onclick: move |_| nav.write().switch_section(Section::Correio),
                 "← VOLTAR"
             }
             p { style: "font-size: 0.8rem; color: #666;", "{estado_endpoint}" }
