@@ -143,6 +143,20 @@ fn replace_top_troca_sem_inflar_a_pilha() {
 }
 
 #[test]
+fn replace_top_na_raiz_empilha_sem_engolir_a_raiz() {
+    let mut nav = NavState::new();
+    nav.replace_top(Screen::MessageDetail(7)).unwrap();
+    assert_eq!(
+        nav.depth(Section::Correio),
+        2,
+        "na raiz, replace_top empilha — a raiz continua no fundo"
+    );
+    assert_eq!(nav.current(), Screen::MessageDetail(7));
+    assert!(nav.pop());
+    assert_eq!(nav.current(), Screen::Inbox);
+}
+
+#[test]
 fn go_home_volta_a_raiz_do_correio_preservando_as_outras_secoes() {
     let mut nav = NavState::new();
     nav.push(Screen::MessageDetail(5)).unwrap();
