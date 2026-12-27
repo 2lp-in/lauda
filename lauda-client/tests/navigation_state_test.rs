@@ -127,6 +127,33 @@ fn regras_e_composicao_pertencem_ao_correio() {
 }
 
 #[test]
+fn replace_top_troca_sem_inflar_a_pilha() {
+    let mut nav = NavState::new();
+    nav.push(Screen::MessageDetail(10)).unwrap();
+    nav.replace_top(Screen::MessageDetail(11)).unwrap();
+    assert_eq!(nav.current(), Screen::MessageDetail(11));
+    assert_eq!(nav.depth(Section::Correio), 2, "troca, não empilha");
+    assert_eq!(
+        nav.replace_top(Screen::Calendar),
+        Err(NavError::WrongSection)
+    );
+    // E o voltar cai na lista, não na mensagem anterior:
+    assert!(nav.pop());
+    assert_eq!(nav.current(), Screen::Inbox);
+}
+
+#[test]
+fn go_home_volta_a_raiz_do_correio_preservando_as_outras_secoes() {
+    let mut nav = NavState::new();
+    nav.push(Screen::MessageDetail(5)).unwrap();
+    nav.switch_section(Section::Contatos);
+    nav.go_home();
+    assert_eq!(nav.active_section(), Section::Correio);
+    assert_eq!(nav.current(), Screen::Inbox);
+    assert_eq!(nav.depth(Section::Correio), 1);
+}
+
+#[test]
 fn reset_volta_ao_estado_inicial() {
     let mut nav = NavState::new();
     nav.push(Screen::MessageDetail(1)).unwrap();

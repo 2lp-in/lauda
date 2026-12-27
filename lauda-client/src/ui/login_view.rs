@@ -4,11 +4,11 @@ use lauda_types::{LoginRequest, MailboxInfo, MessageEnvelope};
 use crate::adapters::HttpApiClient;
 use crate::domain::ports::MailApiClient;
 use crate::domain::session::{SessionConfig, save_session};
-use crate::ui::state::Screen;
+use crate::domain::navigation::NavState;
 
 #[component]
 pub fn LoginView(
-    screen: Signal<Screen>,
+    mut nav: Signal<NavState>,
     session: Signal<SessionConfig>,
     mailboxes: Signal<Vec<MailboxInfo>>,
     current_mailbox: Signal<String>,
@@ -69,7 +69,7 @@ pub fn LoginView(
                     session.set(post_login.session);
 
                     is_loading.set(false);
-                    screen.set(post_login.target_screen);
+                    nav.write().reset();
                 }
                 Err(err) => {
                     is_loading.set(false);

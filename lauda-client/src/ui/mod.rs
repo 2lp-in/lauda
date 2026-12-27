@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 use lauda_types::{MailboxInfo, Message, MessageEnvelope};
 
 pub mod calendar_view;
+pub mod chat_home_view;
 pub mod compose_view;
 pub mod contacts_view;
 pub mod inbox_view;
@@ -9,16 +10,23 @@ pub mod login_view;
 pub mod mailbox_nav;
 pub mod message_view;
 pub mod rules_view;
+pub mod settings_view;
 pub mod state;
+pub mod tab_bar;
 
 use calendar_view::CalendarView;
+use chat_home_view::ChatHomeView;
 use compose_view::ComposeView;
 use contacts_view::ContactsView;
 use inbox_view::InboxView;
 use login_view::LoginView;
 use message_view::MessageView;
 use rules_view::RulesView;
+use settings_view::SettingsView;
+use tab_bar::TabBar;
 pub use state::Screen;
+
+use crate::domain::navigation::{NavState, Section};
 
 use crate::adapters::HttpApiClient;
 use crate::domain::ports::MailApiClient;
@@ -28,13 +36,15 @@ use crate::domain::session::load_session;
 #[component]
 pub fn App() -> Element {
     let initial_session = load_session(None).unwrap_or_default();
-    let initial_screen = if initial_session.token.is_some() {
-        Screen::Inbox
-    } else {
-        Screen::Login
-    };
 
-    let mut screen = use_signal(|| initial_screen);
+    // Navegação por seções (#229): cada seção com sua pilha, na raiz.
+    let mut nav = use_signal(NavState::new);
+    // Estado da lista do Correio que precisa sobreviver à troca de tela:
+    // filtro, seleção, última mensagem tocada e posição de rolagem (#220).
+    let inbox_filter = use_signal(|| inbox_view::InboxFilter::All);
+    let inbox_selected = use_signal(std::collections::HashSet::<u32>::new);
+    let inbox_last_uid = use_signal(|| None::<u32>);
+    let mut inbox_scroll = use_signal(|| 0.0f64);
     let mut session = use_signal(|| initial_session);
     let mut mailboxes = use_signal(Vec::<MailboxInfo>::new);
     let current_mailbox = use_signal(|| "INBOX".to_string());
@@ -60,6 +70,15 @@ pub fn App() -> Element {
             window.addEventListener('popstate', function() {
                 dioxus.send("back");
             });
+            var __lauda_scroll_raf = false;
+            window.addEventListener('scroll', function() {
+                if (__lauda_scroll_raf) return;
+                __lauda_scroll_raf = true;
+                requestAnimationFrame(function() {
+                    __lauda_scroll_raf = false;
+                    dioxus.send("scroll:" + window.scrollY);
+                });
+            }, { passive: true });
             window.addEventListener('keydown', function(e) {
                 var target = e.target;
                 var isInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
@@ -79,38 +98,29 @@ pub fn App() -> Element {
         spawn(async move {
             while let Ok(msg) = eval.recv::<String>().await {
                 if msg == "back" {
-                    let current = screen.read().clone();
-                    match current {
-                        Screen::MessageDetail(_)
-                        | Screen::Compose { .. }
-                        | Screen::Contacts
-                        | Screen::Calendar
-                        | Screen::Rules { .. } => {
-                            screen.set(Screen::Inbox);
-                        }
-                        _ => {}
+                    nav.write().pop();
+                } else if let Some(y) = msg.strip_prefix("scroll:") {
+                    // A rolagem só é da lista enquanto a raiz do Correio é a
+                    // tela visível; é ela que a lista restaura ao remontar.
+                    if nav.read().current() == Screen::Inbox
+                        && let Ok(y) = y.parse::<f64>()
+                    {
+                        inbox_scroll.set(y);
                     }
                 } else if let Some(key) = msg.strip_prefix("key:")
                     && let Some(action) = crate::domain::view::parse_shortcut(key, false)
                 {
                     match action {
                         crate::domain::view::ShortcutAction::BackToInbox => {
-                            let current = screen.read().clone();
-                            match current {
-                                Screen::MessageDetail(_)
-                                | Screen::Compose { .. }
-                                | Screen::Contacts
-                                | Screen::Calendar
-                                | Screen::Rules { .. } => {
-                                    screen.set(Screen::Inbox);
-                                }
-                                _ => {}
-                            }
+                            nav.write().pop();
                         }
                         crate::domain::view::ShortcutAction::Compose => {
-                            let current = screen.read().clone();
-                            if !matches!(current, Screen::Compose { .. } | Screen::Login) {
-                                screen.set(Screen::Compose {
+                            let ja_compondo =
+                                matches!(nav.read().current(), Screen::Compose { .. });
+                            if !ja_compondo && session.read().token.is_some() {
+                                let mut n = nav.write();
+                                n.switch_section(Section::Correio);
+                                let _ = n.push(Screen::Compose {
                                     reply_to: None,
                                     reply_cc: None,
                                     reply_subject: None,
@@ -125,17 +135,10 @@ pub fn App() -> Element {
         });
     });
 
-    // Sincronizar estado do histórico web com a tela ativa
+    // Sincronizar estado do histórico web com a pilha da seção ativa
     use_effect(move || {
-        let current = screen.read().clone();
-        let is_subscreen = matches!(
-            current,
-            Screen::MessageDetail(_)
-                | Screen::Compose { .. }
-                | Screen::Contacts
-                | Screen::Calendar
-                | Screen::Rules { .. }
-        );
+        let state = nav.read().clone();
+        let is_subscreen = state.can_pop(state.active_section());
         let js = if is_subscreen {
             r#"
                 window.__lauda_can_go_back = true;
@@ -297,7 +300,7 @@ pub fn App() -> Element {
                             mailboxes.set(Vec::new());
                             messages.set(Vec::new());
                             active_message.set(None);
-                            screen.set(Screen::Login);
+                            nav.set(NavState::new());
                             break;
                         }
                         Err(_) => {
@@ -453,14 +456,29 @@ pub fn App() -> Element {
     });
 
     let active_token_exists = session.read().token.is_some();
+    let total_unread: u32 = mailboxes.read().iter().map(|m| m.unread_messages).sum();
+    let badges: [Option<u32>; 5] = [
+        if total_unread > 0 {
+            Some(total_unread)
+        } else {
+            None
+        },
+        None,
+        None,
+        None,
+        None,
+    ];
 
     rsx! {
         div {
-            style: "background-color: #f4efe6; color: #0a0a0a; font-family: monospace; min-height: 100vh; padding: 1rem; box-sizing: border-box;",
+            class: "lauda-root",
+            style: "background-color: #f4efe6; color: #0a0a0a; font-family: monospace; min-height: 100vh; padding: 1rem 1rem 4.5rem 1rem; box-sizing: border-box;",
 
-            // Estilos Responsivos Trash Polka
+            // Estilos Responsivos Trash Polka + barra de abas do #229:
+            // inferior no celular, lateral no desktop (um desenho so).
             style {
-                "@media (min-width: 820px) {{ .desktop-mailbox-sidebar {{ display: flex !important; }} }}"
+                ".lauda-tabbar {{ position: fixed; left: 0; right: 0; bottom: 0; display: flex; flex-direction: row; }}
+                 @media (min-width: 820px) {{ .desktop-mailbox-sidebar {{ display: flex !important; }} .lauda-tabbar {{ top: 0; right: auto; width: 11rem; flex-direction: column; border-top: none !important; border-right: 3px solid #0a0a0a; }} .lauda-tab {{ flex: none !important; justify-content: flex-start !important; }} .lauda-root {{ padding-left: 12rem !important; }} }}"
             }
 
             // Header Principal Trash Polka com Alternador Trifocal
@@ -470,7 +488,7 @@ pub fn App() -> Element {
                     style: "cursor: pointer;",
                     onclick: move |_| {
                         if active_token_exists {
-                            screen.set(Screen::Inbox);
+                            nav.write().go_home();
                         }
                     },
                     h1 {
@@ -550,78 +568,107 @@ pub fn App() -> Element {
                 }
             }
 
-            // Exibição da Tela Conforme o Estado de Navegação
-            main {
-                style: "min-width: 0; width: 100%; max-width: 100%; box-sizing: border-box;",
-                match screen.read().clone() {
-                    Screen::Login => rsx! {
-                        LoginView {
-                            screen,
-                            session,
-                            mailboxes,
-                            current_mailbox,
-                            messages,
-                        }
-                    },
-                    Screen::Inbox => rsx! {
-                        InboxView {
-                            screen,
-                            session,
-                            mailboxes,
-                            current_mailbox,
-                            messages,
-                            active_message,
-                            search_query,
-                            search_envelopes,
-                        }
-                    },
-                    Screen::MessageDetail(_uid) => rsx! {
-                        MessageView {
-                            screen,
-                            session,
-                            current_mailbox,
-                            messages,
-                            mailboxes,
-                            active_message,
-                            search_envelopes,
-                        }
-                    },
-                    Screen::Compose {
-                        reply_to,
-                        reply_cc,
-                        reply_subject,
-                        initial_body,
-                    } => rsx! {
-                        ComposeView {
-                            screen,
-                            session,
+            // Exibição conforme a navegação: sem sessão, só o Login (fora da
+            // casca); com sessão, a casca de seções do #229 com a barra de abas.
+            if !active_token_exists {
+                main {
+                    style: "min-width: 0; width: 100%; max-width: 100%; box-sizing: border-box;",
+                    LoginView {
+                        nav,
+                        session,
+                        mailboxes,
+                        current_mailbox,
+                        messages,
+                    }
+                }
+            } else {
+                TabBar { nav, badges }
+                main {
+                    style: "min-width: 0; width: 100%; max-width: 100%; box-sizing: border-box;",
+                    match nav.read().current() {
+                        Screen::Inbox => rsx! {
+                            InboxView {
+                                nav,
+                                inbox_filter,
+                                inbox_selected,
+                                inbox_last_uid,
+                                inbox_scroll,
+                                session,
+                                mailboxes,
+                                current_mailbox,
+                                messages,
+                                active_message,
+                                search_query,
+                                search_envelopes,
+                            }
+                        },
+                        Screen::MessageDetail(_uid) => rsx! {
+                            MessageView {
+                                nav,
+                                session,
+                                current_mailbox,
+                                messages,
+                                mailboxes,
+                                active_message,
+                                search_envelopes,
+                            }
+                        },
+                        Screen::Compose {
                             reply_to,
                             reply_cc,
                             reply_subject,
                             initial_body,
-                            current_mailbox,
-                            messages,
-                        }
-                    },
-                    Screen::Contacts => rsx! {
-                        ContactsView {
-                            screen,
-                            session,
-                        }
-                    },
-                    Screen::Calendar => rsx! {
-                        CalendarView {
-                            screen,
-                            session,
-                        }
-                    },
-                    Screen::Rules { initial_rule } => rsx! {
-                        RulesView {
-                            screen,
-                            session,
-                            initial_rule,
-                        }
-                    },
+                        } => rsx! {
+                            ComposeView {
+                                nav,
+                                session,
+                                reply_to,
+                                reply_cc,
+                                reply_subject,
+                                initial_body,
+                                current_mailbox,
+                                messages,
+                            }
+                        },
+                        Screen::Contacts => rsx! {
+                            ContactsView {
+                                nav,
+                                session,
+                            }
+                        },
+                        Screen::Calendar => rsx! {
+                            CalendarView {
+                                nav,
+                                session,
+                            }
+                        },
+                        Screen::Rules { initial_rule } => rsx! {
+                            RulesView {
+                                nav,
+                                session,
+                                initial_rule,
+                            }
+                        },
+                        Screen::ChatHome => rsx! {
+                            ChatHomeView {}
+                        },
+                        Screen::Settings => rsx! {
+                            SettingsView {
+                                session,
+                                mailboxes,
+                                messages,
+                                active_message,
+                                is_online: *is_online.read(),
+                                sync_pending_count: *sync_pending_count.read(),
+                                outbox_pending_count: *outbox_pending_count.read(),
+                            }
+                        },
+                        // Login mora fora da casca: a máquina de navegação
+                        // nunca o tem como tela corrente.
+                        Screen::Login => rsx! {
+                            div {}
+                        },
+                    }
                 }
             }
         }

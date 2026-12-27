@@ -23,4 +23,8 @@ pub enum Screen {
     Rules {
         initial_rule: Option<lauda_types::sieve::SieveRule>,
     },
+    /// Raiz da seção Chat: a casa do Cochicho (componente da frente própria).
+    ChatHome,
+    /// Raiz da seção Configurações: conta, servidor, sincronização, sobre.
+    Settings,
 }

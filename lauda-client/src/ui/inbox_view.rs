@@ -10,6 +10,7 @@ use crate::domain::sync::ActionType;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::domain::sync::ActionsQueue;
 use crate::domain::time::current_unix_timestamp;
+use crate::domain::navigation::{NavState, Section};
 use crate::ui::state::Screen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,7 +66,11 @@ fn enqueue_and_dispatch_batch(
 
 #[component]
 pub fn InboxView(
-    mut screen: Signal<Screen>,
+    mut nav: Signal<NavState>,
+    inbox_filter: Signal<InboxFilter>,
+    inbox_selected: Signal<HashSet<u32>>,
+    inbox_last_uid: Signal<Option<u32>>,
+    mut inbox_scroll: Signal<f64>,
     mut session: Signal<SessionConfig>,
     mut mailboxes: Signal<Vec<MailboxInfo>>,
     mut current_mailbox: Signal<String>,
@@ -77,12 +82,22 @@ pub fn InboxView(
     let mut is_refreshing = use_signal(|| false);
     let mut is_loading_more = use_signal(|| false);
     let mut has_more = use_signal(|| true);
-    let mut active_filter = use_signal(|| InboxFilter::All);
+    let mut active_filter = inbox_filter;
     let mut is_drawer_open = use_signal(|| false);
     let mut error_msg = use_signal(|| None::<String>);
     let mut loading_uid = use_signal(|| None::<u32>);
-    let mut selected_uids = use_signal(HashSet::<u32>::new);
-    let mut last_interacted_uid = use_signal(|| None::<u32>);
+    let mut selected_uids = inbox_selected;
+    let mut last_interacted_uid = inbox_last_uid;
+
+    // Restaura a posição de rolagem salva pela raiz ao sair da lista.
+    use_effect(move || {
+        let y = *inbox_scroll.read();
+        if y > 0.0 {
+            let _ = dioxus::document::eval(&format!(
+                "requestAnimationFrame(() => window.scrollTo(0, {y}));"
+            ));
+        }
+    });
 
     let mut last_mailbox = use_signal(|| current_mailbox.read().clone());
     use_effect(move || {
@@ -190,7 +205,6 @@ pub fn InboxView(
         mailboxes.set(Vec::new());
         messages.set(Vec::new());
         active_message.set(None);
-        screen.set(Screen::Login);
     };
 
     let username = session.read().username.clone();
@@ -424,27 +438,27 @@ pub fn InboxView(
                         style: crate::domain::view::MOBILE_SAFE_FLEX_ROW,
                         button {
                             style: "background: #dc143c; color: #fff; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 0 #0a0a0a; white-space: nowrap;",
-                            onclick: move |_| screen.set(Screen::Compose {
+                            onclick: move |_| { let _ = nav.write().push(Screen::Compose {
                                 reply_to: None,
                                 reply_cc: None,
                                 reply_subject: None,
                                 initial_body: None,
-                            }),
+                            }); },
                             "+ NOVA MENSAGEM"
                         }
                         button {
                             style: "background: #fff; color: #0a0a0a; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 0 #0a0a0a; white-space: nowrap;",
-                            onclick: move |_| screen.set(Screen::Calendar),
+                            onclick: move |_| nav.write().switch_section(Section::Agenda),
                             "📅 AGENDA"
                         }
                         button {
                             style: "background: #fff; color: #0a0a0a; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 0 #0a0a0a; white-space: nowrap;",
-                            onclick: move |_| screen.set(Screen::Contacts),
+                            onclick: move |_| nav.write().switch_section(Section::Contatos),
                             "👥 CONTATOS"
                         }
                         button {
                             style: "background: #fff; color: #0a0a0a; border: 2px solid #0a0a0a; padding: 0.4rem 0.8rem; font-weight: bold; cursor: pointer; box-shadow: 2px 2px 0 #0a0a0a; white-space: nowrap;",
-                            onclick: move |_| screen.set(Screen::Rules { initial_rule: None }),
+                            onclick: move |_| { let _ = nav.write().push(Screen::Rules { initial_rule: None }); },
                             "⚙ REGRAS"
                         }
                         button {
@@ -981,7 +995,7 @@ pub fn InboxView(
                                                 cached_msg.envelope.is_read = true;
                                             }
                                             active_message.set(Some(cached_msg));
-                                            screen.set(Screen::MessageDetail(uid));
+                                            let _ = nav.write().push(Screen::MessageDetail(uid));
                                             return;
                                         }
 
@@ -1000,7 +1014,7 @@ pub fn InboxView(
                                                         idb_msg.envelope.is_read = true;
                                                     }
                                                     active_message.set(Some(idb_msg));
-                                                    screen.set(Screen::MessageDetail(uid));
+                                                    let _ = nav.write().push(Screen::MessageDetail(uid));
                                                     loading_uid.set(None);
                                                     return;
                                                 }
@@ -1015,7 +1029,7 @@ pub fn InboxView(
                                                             }
                                                             let _ = LocalMessageCache::save_message_idb(&b_name, &msg).await;
                                                             active_message.set(Some(msg));
-                                                            screen.set(Screen::MessageDetail(uid));
+                                                            let _ = nav.write().push(Screen::MessageDetail(uid));
                                                         }
                                                         Err(e) => {
                                                             if was_unread {
@@ -1054,7 +1068,7 @@ pub fn InboxView(
                                                         let _ = cache.save_message(&box_name, &msg);
 
                                                         active_message.set(Some(msg));
-                                                        screen.set(Screen::MessageDetail(uid));
+                                                        let _ = nav.write().push(Screen::MessageDetail(uid));
                                                     }
                                                     Err(e) => {
                                                         // Reverter estado se falhou ao abrir a mensagem
