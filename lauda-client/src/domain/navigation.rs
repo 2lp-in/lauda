@@ -42,7 +42,7 @@ impl Section {
     pub fn root_screen(&self) -> Screen {
         match self {
             Section::Correio => Screen::Inbox,
-            Section::Chat => Screen::ChatHome,
+            Section::Chat => Screen::Cochicho,
             Section::Agenda => Screen::Calendar,
             Section::Contatos => Screen::Contacts,
             Section::Configuracoes => Screen::Settings,
@@ -56,7 +56,7 @@ impl Section {
             | Screen::MessageDetail(_)
             | Screen::Compose { .. }
             | Screen::Rules { .. } => Some(Section::Correio),
-            Screen::ChatHome => Some(Section::Chat),
+            Screen::Cochicho => Some(Section::Chat),
             Screen::Calendar => Some(Section::Agenda),
             Screen::Contacts => Some(Section::Contatos),
             Screen::Settings => Some(Section::Configuracoes),

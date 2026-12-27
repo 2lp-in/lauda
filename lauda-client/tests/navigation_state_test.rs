@@ -36,7 +36,7 @@ fn secoes_na_ordem_e_com_rotulos_do_desenho() {
 #[test]
 fn raiz_de_cada_secao() {
     assert_eq!(Section::Correio.root_screen(), Screen::Inbox);
-    assert_eq!(Section::Chat.root_screen(), Screen::ChatHome);
+    assert_eq!(Section::Chat.root_screen(), Screen::Cochicho);
     assert_eq!(Section::Agenda.root_screen(), Screen::Calendar);
     assert_eq!(Section::Contatos.root_screen(), Screen::Contacts);
     assert_eq!(Section::Configuracoes.root_screen(), Screen::Settings);

@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use lauda_types::{MailboxInfo, Message, MessageEnvelope};
 
 pub mod calendar_view;
-pub mod chat_home_view;
+pub mod cochicho_view;
 pub mod compose_view;
 pub mod contacts_view;
 pub mod inbox_view;
@@ -15,7 +15,7 @@ pub mod state;
 pub mod tab_bar;
 
 use calendar_view::CalendarView;
-use chat_home_view::ChatHomeView;
+use cochicho_view::CochichoView;
 use compose_view::ComposeView;
 use contacts_view::ContactsView;
 use inbox_view::InboxView;
@@ -649,8 +649,11 @@ pub fn App() -> Element {
                                 initial_rule,
                             }
                         },
-                        Screen::ChatHome => rsx! {
-                            ChatHomeView {}
+                        Screen::Cochicho => rsx! {
+                            CochichoView {
+                                nav,
+                                session,
+                            }
                         },
                         Screen::Settings => rsx! {
                             SettingsView {

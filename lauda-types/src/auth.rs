@@ -111,3 +111,36 @@ pub struct ServiceTokenInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<u64>,
 }
+
+/// Configuração de autenticação de pessoas da instância (ticket #219),
+/// como lida em `GET /settings/auth`. Nenhum segredo trafega aqui: os
+/// métodos externos não guardam senha, e o mapa da base local nunca é
+/// devolvido.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthSettingsResponse {
+    /// Método ativo: `local`, `imap` ou `ldap`.
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imap_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldap_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldap_bind_template: Option<String>,
+}
+
+/// Troca da configuração de autenticação (`PUT /settings/auth`).
+/// Aplicada a quente quando válida; recusada com o motivo quando não.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAuthSettingsRequest {
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imap_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldap_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ldap_bind_template: Option<String>,
+}

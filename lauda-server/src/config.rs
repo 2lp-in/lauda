@@ -134,6 +134,134 @@ pub fn basic_users_from_env() -> Vec<(String, String)> {
     parse_basic_users(std::env::var(BASIC_USERS_ENV).ok().as_deref())
 }
 
+/// Método de autenticação de pessoas da instância (ticket #219).
+/// Exatamente um fica ativo por vez; a escolha é configuração, nunca
+/// código — e autenticação externa é sempre opcional: sem configuração,
+/// a instância autentica pela base local.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    Local,
+    Imap,
+    Ldap,
+}
+
+impl AuthMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuthMethod::Local => "local",
+            AuthMethod::Imap => "imap",
+            AuthMethod::Ldap => "ldap",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" => Ok(AuthMethod::Local),
+            "imap" => Ok(AuthMethod::Imap),
+            "ldap" => Ok(AuthMethod::Ldap),
+            other => Err(format!(
+                "LAUDA_AUTH_METHOD desconhecido: '{other}' (esperado: local, imap ou ldap)"
+            )),
+        }
+    }
+}
+
+/// Configuração de autenticação da instância (ticket #219; desenho em
+/// `docs/dev/autenticacao.md`). Os campos de endpoint só são exigidos
+/// pelo método que os usa; método externo sem endpoint é erro de
+/// configuração ruidoso, nunca degradação silenciosa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthConfig {
+    pub method: AuthMethod,
+    pub imap_url: Option<String>,
+    pub smtp_url: Option<String>,
+    pub ldap_url: Option<String>,
+    pub ldap_bind_template: Option<String>,
+}
+
+impl AuthConfig {
+    /// Configuração só com a base local — o padrão de nascimento de
+    /// qualquer instância.
+    pub fn local_default() -> Self {
+        Self {
+            method: AuthMethod::Local,
+            imap_url: None,
+            smtp_url: None,
+            ldap_url: None,
+            ldap_bind_template: None,
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_getter(|key| std::env::var(key).ok())
+    }
+
+    /// Lê a configuração de uma fonte chave→valor (ambiente em
+    /// produção, mapa em teste) e já a valida.
+    pub fn from_getter(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let clean = |key: &str| get(key).filter(|v| !v.trim().is_empty());
+        let method = match clean("LAUDA_AUTH_METHOD") {
+            Some(raw) => AuthMethod::parse(&raw)?,
+            None => AuthMethod::Local,
+        };
+        let config = Self {
+            method,
+            imap_url: clean("LAUDA_AUTH_IMAP_URL"),
+            smtp_url: clean("LAUDA_AUTH_SMTP_URL"),
+            ldap_url: clean("LAUDA_AUTH_LDAP_URL"),
+            ldap_bind_template: clean("LAUDA_AUTH_LDAP_BIND_TEMPLATE"),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Confere o que o método ativo exige. Todo erro nomeia a variável
+    /// responsável.
+    pub fn validate(&self) -> Result<(), String> {
+        fn scheme(url: &str) -> &str {
+            url.split("://").next().unwrap_or("")
+        }
+        match self.method {
+            AuthMethod::Local => Ok(()),
+            AuthMethod::Imap => {
+                if self.imap_url.is_none() && self.smtp_url.is_none() {
+                    return Err(
+                        "método imap exige LAUDA_AUTH_IMAP_URL e/ou LAUDA_AUTH_SMTP_URL"
+                            .to_string(),
+                    );
+                }
+                if let Some(url) = &self.imap_url
+                    && !matches!(scheme(url), "imap" | "imaps")
+                {
+                    return Err(format!(
+                        "LAUDA_AUTH_IMAP_URL com esquema inválido: '{url}' (esperado imap:// ou imaps://)"
+                    ));
+                }
+                if let Some(url) = &self.smtp_url
+                    && !matches!(scheme(url), "smtp" | "smtps")
+                {
+                    return Err(format!(
+                        "LAUDA_AUTH_SMTP_URL com esquema inválido: '{url}' (esperado smtp:// ou smtps://)"
+                    ));
+                }
+                Ok(())
+            }
+            AuthMethod::Ldap => {
+                let url = self
+                    .ldap_url
+                    .as_deref()
+                    .ok_or("método ldap exige LAUDA_AUTH_LDAP_URL")?;
+                if !matches!(scheme(url), "ldap" | "ldaps") {
+                    return Err(format!(
+                        "LAUDA_AUTH_LDAP_URL com esquema inválido: '{url}' (esperado ldap:// ou ldaps://)"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

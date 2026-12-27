@@ -10,6 +10,7 @@ use base64::Engine;
 use lauda_types::calendar::{CalendarEvent, EventTime};
 
 use crate::adapters::http::AppState;
+use crate::domain::ports::AuthProvider as _;
 
 /// Autenticação HTTP Basic ou Bearer para rotas CalDAV.
 pub struct CalDavUser(pub String);
@@ -41,7 +42,7 @@ impl FromRequestParts<AppState> for CalDavUser {
                     base64::engine::general_purpose::STANDARD.decode(basic_b64.trim())
                 && let Ok(user_pass) = String::from_utf8(decoded)
                 && let Some((user, pass)) = user_pass.split_once(':')
-                && state.backend.authenticate(user, pass).await.is_ok()
+                && state.auth_service.authenticate(user, pass).await.is_ok()
             {
                 return Ok(CalDavUser(user.to_string()));
             } else if let Some(token) = header.strip_prefix("Bearer ") {

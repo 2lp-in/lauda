@@ -21,7 +21,7 @@ Cinco seções, nesta ordem, com a tela de abertura em Correio:
 | Ordem | Seção | Tela raiz | Observação |
 |---|---|---|---|
 | 1 | Correio | `Inbox` | pilha: Inbox → MessageDetail / Compose / Rules |
-| 2 | Chat | `ChatHome` | ponto de montagem do Cochicho (frente própria, #227/#269/#270) |
+| 2 | Chat | `Cochicho` | o componente real do #269, já na main quando o ciclo mergeou (a tela de espera `ChatHome` que o ciclo desenhou saiu na resolução do merge) |
 | 3 | Agenda | `Calendar` | |
 | 4 | Contatos | `Contacts` | |
 | 5 | Configurações | `Settings` | conta/servidor, sincronização, sobre/versões |
@@ -80,7 +80,8 @@ e mora na raiz, ao lado do `NavState`:
 - Desktop em dois painéis (lista/detalhe lado a lado) dentro das seções.
 - Gestos na lista (deslizar pra arquivar/lixeira).
 - O Cochicho em si (componente e transporte): frente própria já em execução;
-  aqui ele ganha só a casa — a aba e a pilha da seção Chat.
+  aqui ele ganha a casa — a aba e a pilha da seção Chat, com a raiz sendo a
+  tela dele.
 - Edição do método de login pela aba Configurações: a leitura/escrita vive
   hoje na API com guarda de token de serviço (#219); a aba mostra conta,
   servidor, sincronização e versões. Gestão pelo app pede decisão de API
