@@ -4,8 +4,8 @@ use lauda_types::{MailboxInfo, Message, MessageEnvelope, ViewMode, message::Sign
 
 use crate::adapters::HttpApiClient;
 use crate::domain::calendar_cache::LocalCalendarCache;
-use crate::domain::ports::MailApiClient;
 use crate::domain::navigation::NavState;
+use crate::domain::ports::MailApiClient;
 use crate::domain::session::SessionConfig;
 use crate::domain::view::{
     MESSAGE_BODY_CONTAINER_STYLE, MESSAGE_VIEW_ROOT_STYLE, clean_comment_tags,

@@ -4,8 +4,8 @@ use lauda_types::contact::ContactEntry;
 use crate::domain::contacts_cache::{
     LocalContactsCache, create_local_contact, format_contact_recipient,
 };
-use crate::domain::session::SessionConfig;
 use crate::domain::navigation::{NavState, Section};
+use crate::domain::session::SessionConfig;
 use crate::ui::state::Screen;
 
 #[component]

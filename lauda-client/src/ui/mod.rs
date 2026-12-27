@@ -23,8 +23,8 @@ use login_view::LoginView;
 use message_view::MessageView;
 use rules_view::RulesView;
 use settings_view::SettingsView;
-use tab_bar::TabBar;
 pub use state::Screen;
+use tab_bar::TabBar;
 
 use crate::domain::navigation::{NavState, Section};
 

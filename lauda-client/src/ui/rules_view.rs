@@ -5,9 +5,9 @@ use lauda_types::sieve::{
 };
 
 use crate::adapters::HttpApiClient;
+use crate::domain::navigation::NavState;
 use crate::domain::ports::MailApiClient;
 use crate::domain::session::SessionConfig;
-use crate::domain::navigation::NavState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditorMode {

@@ -2,9 +2,9 @@ use dioxus::prelude::*;
 use lauda_types::{ComposeForm, MessageEnvelope};
 
 use crate::adapters::HttpApiClient;
+use crate::domain::navigation::NavState;
 use crate::domain::ports::MailApiClient;
 use crate::domain::session::SessionConfig;
-use crate::domain::navigation::NavState;
 
 #[component]
 pub fn ComposeView(

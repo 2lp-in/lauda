@@ -4,13 +4,13 @@ use std::collections::HashSet;
 
 use crate::adapters::HttpApiClient;
 use crate::domain::cache::{LocalMessageCache, get_default_cache_dir};
+use crate::domain::navigation::{NavState, Section};
 use crate::domain::ports::MailApiClient;
 use crate::domain::session::SessionConfig;
 use crate::domain::sync::ActionType;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::domain::sync::ActionsQueue;
 use crate::domain::time::current_unix_timestamp;
-use crate::domain::navigation::{NavState, Section};
 use crate::ui::state::Screen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

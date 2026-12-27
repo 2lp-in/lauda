@@ -2,9 +2,9 @@ use dioxus::prelude::*;
 use lauda_types::{LoginRequest, MailboxInfo, MessageEnvelope};
 
 use crate::adapters::HttpApiClient;
+use crate::domain::navigation::NavState;
 use crate::domain::ports::MailApiClient;
 use crate::domain::session::{SessionConfig, save_session};
-use crate::domain::navigation::NavState;
 
 #[component]
 pub fn LoginView(

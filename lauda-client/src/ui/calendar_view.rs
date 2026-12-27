@@ -6,9 +6,9 @@ use lauda_types::calendar::{
 };
 
 use crate::domain::calendar_cache::LocalCalendarCache;
+use crate::domain::navigation::{NavState, Section};
 use crate::domain::session::SessionConfig;
 use crate::domain::time::current_unix_timestamp;
-use crate::domain::navigation::{NavState, Section};
 use lauda_types::contact::ContactEntry;
 
 /// Texto de instrução e sugestão (placeholder) genérico e neutro para o campo Quick-Add.
