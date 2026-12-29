@@ -169,7 +169,9 @@ async fn test_rename_preserves_messages_and_uids() {
             recipients_cc: String::new(),
             segment_embeddings: Vec::new(),
         };
-        store.save_document_full("Projetos", &doc, 0, false).unwrap();
+        store
+            .save_document_full("Projetos", &doc, 0, false)
+            .unwrap();
     }
 
     let outcome = backend

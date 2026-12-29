@@ -2632,9 +2632,7 @@ impl MailBackend for MaildirBackend {
             let boxes = self.present_indexed_mailboxes();
             let rows = store
                 .list_envelopes_all(&boxes, limit, offset)
-                .map_err(|e| {
-                    BackendError::Internal(format!("Falha ao listar pelo índice: {e}"))
-                })?;
+                .map_err(|e| BackendError::Internal(format!("Falha ao listar pelo índice: {e}")))?;
             return Ok(rows
                 .into_iter()
                 .map(|row| {

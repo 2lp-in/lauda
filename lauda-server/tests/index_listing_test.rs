@@ -10,13 +10,7 @@
 use lauda_server::adapters::MaildirBackend;
 use lauda_server::domain::ports::MailBackend;
 
-fn eml(
-    from: &str,
-    to: &str,
-    subject: &str,
-    date: &str,
-    extra_headers: &str,
-) -> String {
+fn eml(from: &str, to: &str, subject: &str, date: &str, extra_headers: &str) -> String {
     format!(
         "From: {from}\nTo: {to}\nSubject: {subject}\nDate: {date}\n{extra_headers}Content-Type: text/plain; charset=utf-8\n\nCorpo de {subject}\n"
     )
@@ -29,9 +23,8 @@ fn write_inbox(root: &std::path::Path, seq: u32, uid: u32, flags: &str, content:
     let fname = format!("1728000{seq:03}.M123P456.test:2,{flags}");
     std::fs::write(root.join("cur").join(&fname), content).unwrap();
     let uidlist = root.join("dovecot-uidlist");
-    let mut cur = std::fs::read_to_string(&uidlist).unwrap_or_else(|_| {
-        "3 V1728000000 N100 Gabcdef\n".to_string()
-    });
+    let mut cur = std::fs::read_to_string(&uidlist)
+        .unwrap_or_else(|_| "3 V1728000000 N100 Gabcdef\n".to_string());
     cur.push_str(&format!("{uid} :1728000{seq:03}.M123P456.test\n"));
     std::fs::write(&uidlist, cur).unwrap();
 }
@@ -50,9 +43,45 @@ fn backend_with_inbox() -> (tempfile::TempDir, MaildirBackend) {
 async fn contadores_vem_do_indice_nao_do_disco() {
     let (_tmp, backend) = backend_with_inbox();
     let root = _tmp.path();
-    write_inbox(root, 1, 100, "", &eml("a@2lp.in", "l@lohn.in", "Um", "Mon, 05 Oct 2026 10:00:00 +0000", ""));
-    write_inbox(root, 2, 101, "", &eml("a@2lp.in", "l@lohn.in", "Dois", "Mon, 05 Oct 2026 11:00:00 +0000", ""));
-    write_inbox(root, 3, 102, "S", &eml("a@2lp.in", "l@lohn.in", "Tres", "Mon, 05 Oct 2026 12:00:00 +0000", ""));
+    write_inbox(
+        root,
+        1,
+        100,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "Um",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "",
+        ),
+    );
+    write_inbox(
+        root,
+        2,
+        101,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "Dois",
+            "Mon, 05 Oct 2026 11:00:00 +0000",
+            "",
+        ),
+    );
+    write_inbox(
+        root,
+        3,
+        102,
+        "S",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "Tres",
+            "Mon, 05 Oct 2026 12:00:00 +0000",
+            "",
+        ),
+    );
     backend.sync_all_mailboxes_once().await;
 
     let boxes = backend.list_mailboxes("lumen").await.unwrap();
@@ -62,15 +91,33 @@ async fn contadores_vem_do_indice_nao_do_disco() {
 
     // Diverge o disco SEM ingerir: entra um arquivo novo e some um
     // indexado. A listagem lê o índice — nada muda.
-    write_inbox(root, 4, 103, "", &eml("a@2lp.in", "l@lohn.in", "Quatro", "Mon, 05 Oct 2026 13:00:00 +0000", ""));
+    write_inbox(
+        root,
+        4,
+        103,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "Quatro",
+            "Mon, 05 Oct 2026 13:00:00 +0000",
+            "",
+        ),
+    );
     std::fs::remove_file(root.join("cur").join("1728000001.M123P456.test:2,")).unwrap();
 
     let boxes = backend.list_mailboxes("lumen").await.unwrap();
     let inbox = boxes.iter().find(|m| m.name == "INBOX").unwrap();
-    assert_eq!(inbox.total_messages, 3, "contador segue o índice, não o disco");
+    assert_eq!(
+        inbox.total_messages, 3,
+        "contador segue o índice, não o disco"
+    );
     assert_eq!(inbox.unread_messages, 2);
 
-    let msgs = backend.list_messages("lumen", "INBOX", None, None).await.unwrap();
+    let msgs = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
     assert_eq!(msgs.len(), 3);
     assert!(msgs.iter().all(|m| m.subject != "Quatro"));
 }
@@ -85,20 +132,38 @@ async fn envelopes_ordem_uid_desc_e_paginacao() {
             i,
             100 + i,
             "",
-            &eml("a@2lp.in", "l@lohn.in", &format!("Msg {i}"), "Mon, 05 Oct 2026 10:00:00 +0000", ""),
+            &eml(
+                "a@2lp.in",
+                "l@lohn.in",
+                &format!("Msg {i}"),
+                "Mon, 05 Oct 2026 10:00:00 +0000",
+                "",
+            ),
         );
     }
     backend.sync_all_mailboxes_once().await;
 
-    let all = backend.list_messages("lumen", "INBOX", None, None).await.unwrap();
+    let all = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
     assert_eq!(all.len(), 5);
     for w in all.windows(2) {
         assert!(w[0].uid > w[1].uid, "ordem uid DESC");
     }
 
-    let p1 = backend.list_messages("lumen", "INBOX", Some(2), Some(0)).await.unwrap();
-    let p2 = backend.list_messages("lumen", "INBOX", Some(2), Some(2)).await.unwrap();
-    let p3 = backend.list_messages("lumen", "INBOX", Some(2), Some(4)).await.unwrap();
+    let p1 = backend
+        .list_messages("lumen", "INBOX", Some(2), Some(0))
+        .await
+        .unwrap();
+    let p2 = backend
+        .list_messages("lumen", "INBOX", Some(2), Some(2))
+        .await
+        .unwrap();
+    let p3 = backend
+        .list_messages("lumen", "INBOX", Some(2), Some(4))
+        .await
+        .unwrap();
     assert_eq!(p1.len(), 2);
     assert_eq!(p2.len(), 2);
     assert_eq!(p3.len(), 1);
@@ -111,18 +176,37 @@ async fn envelope_campos_destinatarios_e_thread() {
     let (_tmp, backend) = backend_with_inbox();
     let root = _tmp.path();
     write_inbox(
-        root, 1, 100, "",
-        &eml("orig@2lp.in", "dest@2lp.in", "Base", "Mon, 05 Oct 2026 10:00:00 +0000",
-             "Message-ID: <m1@2lp.in>\nCc: copia@2lp.in\n"),
+        root,
+        1,
+        100,
+        "",
+        &eml(
+            "orig@2lp.in",
+            "dest@2lp.in",
+            "Base",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "Message-ID: <m1@2lp.in>\nCc: copia@2lp.in\n",
+        ),
     );
     write_inbox(
-        root, 2, 101, "",
-        &eml("dest@2lp.in", "orig@2lp.in", "Re: Base", "Mon, 05 Oct 2026 11:00:00 +0000",
-             "Message-ID: <m2@2lp.in>\nIn-Reply-To: <m1@2lp.in>\nReferences: <m1@2lp.in>\n"),
+        root,
+        2,
+        101,
+        "",
+        &eml(
+            "dest@2lp.in",
+            "orig@2lp.in",
+            "Re: Base",
+            "Mon, 05 Oct 2026 11:00:00 +0000",
+            "Message-ID: <m2@2lp.in>\nIn-Reply-To: <m1@2lp.in>\nReferences: <m1@2lp.in>\n",
+        ),
     );
     backend.sync_all_mailboxes_once().await;
 
-    let msgs = backend.list_messages("lumen", "INBOX", None, None).await.unwrap();
+    let msgs = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
     assert_eq!(msgs.len(), 2);
     let base = msgs.iter().find(|m| m.subject == "Base").unwrap();
     assert_eq!(base.to.as_deref(), Some("dest@2lp.in"));
@@ -139,10 +223,30 @@ async fn caixa_all_agrega_do_indice_com_origem() {
     let (_tmp, backend) = backend_with_inbox();
     let root = _tmp.path();
     std::fs::create_dir_all(root.join(".Sent").join("cur")).unwrap();
-    write_inbox(root, 1, 100, "", &eml("a@2lp.in", "l@lohn.in", "DaInbox", "Mon, 05 Oct 2026 10:00:00 +0000", ""));
+    write_inbox(
+        root,
+        1,
+        100,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "DaInbox",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "",
+        ),
+    );
     std::fs::write(
-        root.join(".Sent").join("cur").join("1728000009.M123P456.test:2,S"),
-        eml("l@lohn.in", "b@2lp.in", "DaSent", "Tue, 06 Oct 2026 10:00:00 +0000", ""),
+        root.join(".Sent")
+            .join("cur")
+            .join("1728000009.M123P456.test:2,S"),
+        eml(
+            "l@lohn.in",
+            "b@2lp.in",
+            "DaSent",
+            "Tue, 06 Oct 2026 10:00:00 +0000",
+            "",
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -152,7 +256,10 @@ async fn caixa_all_agrega_do_indice_com_origem() {
     .unwrap();
     backend.sync_all_mailboxes_once().await;
 
-    let all = backend.list_messages("lumen", "All", None, None).await.unwrap();
+    let all = backend
+        .list_messages("lumen", "All", None, None)
+        .await
+        .unwrap();
     assert_eq!(all.len(), 2);
     // Mais nova primeiro (ordem por data do contrato do All).
     assert_eq!(all[0].subject, "DaSent");
@@ -165,15 +272,39 @@ async fn caixa_all_agrega_do_indice_com_origem() {
 async fn marcada_atualiza_o_indice_e_a_listagem() {
     let (_tmp, backend) = backend_with_inbox();
     let root = _tmp.path();
-    write_inbox(root, 1, 100, "", &eml("a@2lp.in", "l@lohn.in", "Estrela", "Mon, 05 Oct 2026 10:00:00 +0000", ""));
+    write_inbox(
+        root,
+        1,
+        100,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "Estrela",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "",
+        ),
+    );
     backend.sync_all_mailboxes_once().await;
 
-    backend.mark_message_flagged("lumen", "INBOX", 100, true).await.unwrap();
-    let msgs = backend.list_messages("lumen", "INBOX", None, None).await.unwrap();
+    backend
+        .mark_message_flagged("lumen", "INBOX", 100, true)
+        .await
+        .unwrap();
+    let msgs = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
     assert!(msgs[0].is_flagged, "flagged aparece na listagem do índice");
 
-    backend.mark_message_flagged("lumen", "INBOX", 100, false).await.unwrap();
-    let msgs = backend.list_messages("lumen", "INBOX", None, None).await.unwrap();
+    backend
+        .mark_message_flagged("lumen", "INBOX", 100, false)
+        .await
+        .unwrap();
+    let msgs = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
     assert!(!msgs[0].is_flagged);
 }
 
@@ -186,8 +317,14 @@ async fn movida_preserva_flags_e_anexo_na_listagem() {
     write_inbox(root, 1, 100, "F", content);
     backend.sync_all_mailboxes_once().await;
 
-    backend.move_message("lumen", "INBOX", "Trash", 100).await.unwrap();
-    let msgs = backend.list_messages("lumen", "Trash", None, None).await.unwrap();
+    backend
+        .move_message("lumen", "INBOX", "Trash", 100)
+        .await
+        .unwrap();
+    let msgs = backend
+        .list_messages("lumen", "Trash", None, None)
+        .await
+        .unwrap();
     assert_eq!(msgs.len(), 1);
     assert!(!msgs[0].is_read, "movida não nasce lida no índice");
     assert!(msgs[0].is_flagged, "movida preserva a marca");
@@ -198,14 +335,25 @@ async fn movida_preserva_flags_e_anexo_na_listagem() {
 async fn reconciliacao_repara_flags_divergentes() {
     let (_tmp, backend) = backend_with_inbox();
     let root = _tmp.path();
-    write_inbox(root, 1, 100, "S", &eml("a@2lp.in", "l@lohn.in", "Lida", "Mon, 05 Oct 2026 10:00:00 +0000", ""));
+    write_inbox(
+        root,
+        1,
+        100,
+        "S",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "Lida",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "",
+        ),
+    );
     backend.sync_all_mailboxes_once().await;
 
     // Corrompe o índice como o move antigo fazia (flags divergentes do disco).
-    let store = lauda_server::adapters::sqlite_index::SqliteIndexStore::open(
-        root.join(".lauda_index.db"),
-    )
-    .unwrap();
+    let store =
+        lauda_server::adapters::sqlite_index::SqliteIndexStore::open(root.join(".lauda_index.db"))
+            .unwrap();
     {
         let conn = store.raw_connection();
         conn.execute(
@@ -218,13 +366,19 @@ async fn reconciliacao_repara_flags_divergentes() {
 
     let boxes = backend.list_mailboxes("lumen").await.unwrap();
     let inbox = boxes.iter().find(|m| m.name == "INBOX").unwrap();
-    assert_eq!(inbox.unread_messages, 1, "antes do reparo, o índice divergente aparece");
+    assert_eq!(
+        inbox.unread_messages, 1,
+        "antes do reparo, o índice divergente aparece"
+    );
 
     backend.sync_all_mailboxes_once().await;
 
     let boxes = backend.list_mailboxes("lumen").await.unwrap();
     let inbox = boxes.iter().find(|m| m.name == "INBOX").unwrap();
-    assert_eq!(inbox.unread_messages, 0, "reconciliação reparou a flag pelo disco");
+    assert_eq!(
+        inbox.unread_messages, 0,
+        "reconciliação reparou a flag pelo disco"
+    );
 }
 
 #[tokio::test]
@@ -232,23 +386,48 @@ async fn crypto_aparece_no_envelope_da_listagem() {
     let (_tmp, backend) = backend_with_inbox();
     let root = _tmp.path();
     write_inbox(
-        root, 1, 100, "",
-        &eml("a@2lp.in", "l@lohn.in", "ComAutocrypt", "Mon, 05 Oct 2026 10:00:00 +0000",
-             "Autocrypt: addr=a@2lp.in; type=p; prefer-encrypt=mutual; keydata=AAAA\n"),
+        root,
+        1,
+        100,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "ComAutocrypt",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "Autocrypt: addr=a@2lp.in; type=p; prefer-encrypt=mutual; keydata=AAAA\n",
+        ),
     );
     write_inbox(
-        root, 2, 101, "",
-        &eml("b@2lp.in", "l@lohn.in", "Decifrada", "Mon, 05 Oct 2026 11:00:00 +0000",
-             "X-Ishcondidim-Decrypted: verified=pass\n"),
+        root,
+        2,
+        101,
+        "",
+        &eml(
+            "b@2lp.in",
+            "l@lohn.in",
+            "Decifrada",
+            "Mon, 05 Oct 2026 11:00:00 +0000",
+            "X-Ishcondidim-Decrypted: verified=pass\n",
+        ),
     );
     backend.sync_all_mailboxes_once().await;
 
-    let msgs = backend.list_messages("lumen", "INBOX", None, None).await.unwrap();
+    let msgs = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
     let ac = msgs.iter().find(|m| m.subject == "ComAutocrypt").unwrap();
-    let meta = ac.crypto_meta.as_ref().expect("crypto_meta presente (autocrypt)");
+    let meta = ac
+        .crypto_meta
+        .as_ref()
+        .expect("crypto_meta presente (autocrypt)");
     assert!(meta.has_autocrypt);
     let dec = msgs.iter().find(|m| m.subject == "Decifrada").unwrap();
-    let meta = dec.crypto_meta.as_ref().expect("crypto_meta presente (ishcondidim)");
+    let meta = dec
+        .crypto_meta
+        .as_ref()
+        .expect("crypto_meta presente (ishcondidim)");
     assert!(meta.is_encrypted);
     assert_eq!(
         meta.signature_status,
@@ -270,5 +449,10 @@ async fn sem_indice_listagem_e_erro_alto() {
     let backend = MaildirBackend::new(root);
     backend.add_user("lumen", "senha-ficticia-de-teste");
     assert!(backend.list_mailboxes("lumen").await.is_err());
-    assert!(backend.list_messages("lumen", "INBOX", None, None).await.is_err());
+    assert!(
+        backend
+            .list_messages("lumen", "INBOX", None, None)
+            .await
+            .is_err()
+    );
 }

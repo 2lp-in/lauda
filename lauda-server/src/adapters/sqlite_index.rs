@@ -2212,7 +2212,11 @@ impl SqliteIndexStore {
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
-            params![mailbox, limit.map(|l| l as i64).unwrap_or(-1), offset as i64],
+            params![
+                mailbox,
+                limit.map(|l| l as i64).unwrap_or(-1),
+                offset as i64
+            ],
             Self::row_to_envelope,
         )?;
         rows.collect()
