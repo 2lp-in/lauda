@@ -7,8 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lauda_index::{IndexedDoc, SegmentKind};
+use lauda_index::IndexedDoc;
 use lauda_server::adapters::sqlite_index::SqliteIndexStore;
+use urupema::domain::SegmentKind;
 
 fn doc(uid: u32, mailbox: &str) -> IndexedDoc {
     let mut term_frequencies = HashMap::new();
@@ -47,7 +48,7 @@ fn move_document_carrega_a_carga_de_busca() {
     envelope.segment_embeddings = Vec::new();
 
     let carried = store
-        .move_document("INBOX", 7, &envelope, false)
+        .move_document("INBOX", 7, "Archive", &envelope, false)
         .unwrap();
     assert!(carried, "havia documento de origem: a carga foi transferida");
 
@@ -82,7 +83,7 @@ fn move_document_sem_origem_grava_so_o_envelope() {
     let store = SqliteIndexStore::open(tmp.path().join("idx.db")).unwrap();
 
     let carried = store
-        .move_document("INBOX", 7, &doc(9, "Archive"), false)
+        .move_document("INBOX", 7, "Archive", &doc(9, "Archive"), false)
         .unwrap();
     assert!(!carried, "sem documento de origem, nada foi transferido");
 

@@ -40,10 +40,16 @@ fn backend_with_inbox() -> (tempfile::TempDir, MaildirBackend) {
 
 #[tokio::test]
 async fn movida_continua_achavel_por_bm25_no_destino() {
-    let (_tmp, backend) = backend_with_inbox();
-    let root = _tmp.path();
+    // A indexação completa (termos do corpo + embeddings) é do indexador
+    // contínuo: o primeiro ciclo roda na partida e o seguinte só depois
+    // do intervalo — intervalo de 1h deixa a janela da prova determinística,
+    // sem o indexador reparar a mensagem movida no meio do teste.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::create_dir_all(root.join("cur")).unwrap();
+    std::fs::create_dir_all(root.join("new")).unwrap();
     write_inbox(
-        root,
+        &root,
         1,
         100,
         "",
@@ -55,34 +61,62 @@ async fn movida_continua_achavel_por_bm25_no_destino() {
             "O jerimum vai ao forno com alecrim por quarenta minutos.",
         ),
     );
-    backend.sync_all_mailboxes_once().await;
+    let backend = std::sync::Arc::new(
+        MaildirBackend::new(&root)
+            .with_embedding_provider(lauda_index::DynamicEmbeddingProvider::new_fallback()),
+    );
+    backend.add_user("lumen", "senha-ficticia-de-teste");
+    backend.clone().start_continuous_indexer(3600);
 
-    let antes = backend
-        .search_messages("lumen", "INBOX", "jerimum")
-        .await
-        .unwrap();
-    assert_eq!(antes.messages.len(), 1, "antes de mover, a busca acha na INBOX");
+    // Prontidão: a busca acha a mensagem na INBOX (termos já indexados).
+    let mut pronta = false;
+    for _ in 0..200 {
+        let r = backend
+            .search_messages("lumen", "INBOX", "jerimum")
+            .await
+            .unwrap();
+        if r.messages.iter().any(|m| m.subject == "Receita da casa") {
+            pronta = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(pronta, "a mensagem indexada tem que aparecer na busca da INBOX");
 
     backend
         .move_message("lumen", "INBOX", "Archive", 100)
         .await
         .unwrap();
 
+    // Sem nova espera: quem carrega a carga é o mover, não o indexador.
     let destino = backend
         .search_messages("lumen", "Archive", "jerimum")
         .await
         .unwrap();
-    assert_eq!(
-        destino.messages.len(),
-        1,
-        "depois de mover, a busca tem que achar a mensagem no destino"
+    assert!(
+        destino
+            .messages
+            .iter()
+            .any(|m| m.subject == "Receita da casa"),
+        "depois de mover, a busca tem que achar a mensagem no destino: {:?}",
+        destino
+            .messages
+            .iter()
+            .map(|m| &m.subject)
+            .collect::<Vec<_>>()
     );
 
     let origem = backend
         .search_messages("lumen", "INBOX", "jerimum")
         .await
         .unwrap();
-    assert_eq!(origem.messages.len(), 0, "a origem não acha mais a mensagem movida");
+    assert!(
+        origem
+            .messages
+            .iter()
+            .all(|m| m.subject != "Receita da casa"),
+        "a origem não acha mais a mensagem movida"
+    );
 }
 
 #[tokio::test]
