@@ -782,6 +782,142 @@ impl SqliteIndexStore {
         Ok(())
     }
 
+    /// Transfere o documento de `(src_mailbox, src_uid)` para o destino
+    /// `(dest_mailbox, dest.uid)` preservando a carga de busca da origem —
+    /// termos, `doc_len` e embeddings (#318). O envelope gravado é o de
+    /// `dest` (fresco do arquivo movido); a carga vem da linha de origem.
+    /// Sem documento de origem, grava `dest` como ele veio (envelope com a
+    /// carga que tiver, em geral vazia) e devolve `false`. Os termos do
+    /// índice invertido e o vetor em RAM acompanham a transferência, na
+    /// mesma transação (o vetor, logo após o commit).
+    pub fn move_document(
+        &self,
+        src_mailbox: &str,
+        src_uid: u32,
+        dest_mailbox: &str,
+        dest: &IndexedDoc,
+        has_autocrypt: bool,
+    ) -> Result<bool, rusqlite::Error> {
+        let mut conn = self.write_conn.lock().unwrap();
+
+        // Carga da origem: (terms_json, embeddings_blob, doc_len).
+        let payload: Option<(String, Vec<u8>, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT terms_json, embeddings_blob, doc_len FROM indexed_documents \
+                 WHERE mailbox = ?1 AND uid = ?2",
+            )?;
+            match stmt.query_row(params![src_mailbox, src_uid], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            }) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let carried = payload.is_some();
+
+        let (terms_json, embeddings_blob, doc_len) = match &payload {
+            Some((terms, blob, len)) => (terms.clone(), blob.clone(), *len),
+            None => (
+                serde_json::to_string(&dest.term_frequencies).unwrap_or_else(|_| "{}".to_string()),
+                encode_segment_embeddings(&dest.segment_embeddings),
+                dest.doc_len as i64,
+            ),
+        };
+        let effective_embeddings: Vec<(SegmentKind, Vec<f32>)> = match &payload {
+            Some((_, blob, _)) => decode_segment_embeddings(blob),
+            None => dest.segment_embeddings.clone(),
+        };
+
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO indexed_documents (
+                mailbox, uid, mtime, subject, sender, date,
+                is_read, is_flagged, has_attachments, doc_len,
+                terms_json, embeddings_blob, has_autocrypt,
+                recipients_to, recipients_cc
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                dest_mailbox,
+                dest.uid,
+                0,
+                dest.subject,
+                dest.sender,
+                dest.date,
+                if dest.is_read { 1 } else { 0 },
+                if dest.is_flagged { 1 } else { 0 },
+                if dest.has_attachments { 1 } else { 0 },
+                doc_len,
+                terms_json,
+                embeddings_blob,
+                if has_autocrypt { 1 } else { 0 },
+                dest.recipients_to,
+                dest.recipients_cc,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM inverted_index WHERE mailbox = ?1 AND uid = ?2",
+            params![dest_mailbox, dest.uid],
+        )?;
+        if carried {
+            tx.execute(
+                "INSERT OR REPLACE INTO inverted_index (term, mailbox, uid, tf) \
+                 SELECT term, ?1, ?2, tf FROM inverted_index \
+                 WHERE mailbox = ?3 AND uid = ?4",
+                params![dest_mailbox, dest.uid, src_mailbox, src_uid],
+            )?;
+        } else {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO inverted_index (term, mailbox, uid, tf) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (term, &tf) in &dest.term_frequencies {
+                stmt.execute(params![term, dest_mailbox, dest.uid, tf])?;
+            }
+        }
+
+        if src_mailbox != dest_mailbox || src_uid != dest.uid {
+            tx.execute(
+                "DELETE FROM inverted_index WHERE mailbox = ?1 AND uid = ?2",
+                params![src_mailbox, src_uid],
+            )?;
+            tx.execute(
+                "DELETE FROM indexed_documents WHERE mailbox = ?1 AND uid = ?2",
+                params![src_mailbox, src_uid],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+
+        // Índice vetorial em RAM: sai da origem, entra no destino com o
+        // vetor representativo da carga efetiva (mesmas regras de teto do
+        // save_document_full).
+        {
+            let mut indexes = self.vector_indexes.write().unwrap();
+            if let Some(idx) = indexes.get_mut(src_mailbox) {
+                idx.remove(src_uid);
+            }
+            if self.max_ram_vectors_per_box > 0
+                && let Some(rep_vec) = extract_representative_vector(&effective_embeddings)
+            {
+                let dim = rep_vec.len();
+                if dim > 0 {
+                    let idx = indexes
+                        .entry(dest_mailbox.to_string())
+                        .or_insert_with(|| FlatVectorIndex::new(dim));
+                    if idx.dim() != dim {
+                        *idx = FlatVectorIndex::new(dim);
+                    }
+                    if idx.len() < self.max_ram_vectors_per_box {
+                        idx.insert(dest.uid, &rep_vec);
+                    }
+                }
+            }
+        }
+
+        Ok(carried)
+    }
+
     /// Limpa todos os documentos indexados e termos invertidos da caixa postal informada,
     /// permitindo uma reindexação completa do zero.
     pub fn clear_mailbox_index(&self, mailbox: &str) -> Result<(), rusqlite::Error> {

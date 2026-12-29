@@ -3191,7 +3191,6 @@ impl MailBackend for MaildirBackend {
 
         let dest_canonical = Self::canonical_mailbox_name(dest_box);
         if let Some(ref store) = self.sqlite_index {
-            let _ = store.remove_document(&Self::canonical_mailbox_name(src_box), uid);
             // #313: todo destino entra no índice, inclusive a lixeira —
             // com a listagem servida do índice, pular a lixeira faria a
             // mensagem movida sumir da caixa até a próxima ingestão.
@@ -3239,10 +3238,14 @@ impl MailBackend for MaildirBackend {
                     recipients_cc: Self::recipients_from_headers(&parsed).1,
                     segment_embeddings: Vec::new(),
                 };
-                let _ = store.save_document_full(
+                // #318: a transferência carrega a carga de busca da
+                // origem (termos, doc_len, embeddings) — salvar o destino
+                // com a carga vazia fazia a busca perder a mensagem movida.
+                let _ = store.move_document(
+                    &Self::canonical_mailbox_name(src_box),
+                    uid,
                     &dest_canonical,
                     &doc,
-                    0,
                     Self::has_autocrypt_header(&parsed),
                 );
                 let _ = store.save_thread_metadata(
@@ -3258,6 +3261,11 @@ impl MailBackend for MaildirBackend {
                     dest_uid,
                     Self::extract_crypto_meta_from_headers(&parsed).as_ref(),
                 );
+            } else {
+                // Arquivo movido ilegível/corrompido: sem envelope novo,
+                // mas a origem sai do índice como antes — o arquivo não
+                // está mais lá e a reconciliação completa o resto.
+                let _ = store.remove_document(&Self::canonical_mailbox_name(src_box), uid);
             }
         }
 
