@@ -819,8 +819,7 @@ impl SqliteIndexStore {
         let (terms_json, embeddings_blob, doc_len) = match &payload {
             Some((terms, blob, len)) => (terms.clone(), blob.clone(), *len),
             None => (
-                serde_json::to_string(&dest.term_frequencies)
-                    .unwrap_or_else(|_| "{}".to_string()),
+                serde_json::to_string(&dest.term_frequencies).unwrap_or_else(|_| "{}".to_string()),
                 encode_segment_embeddings(&dest.segment_embeddings),
                 dest.doc_len as i64,
             ),

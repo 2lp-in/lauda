@@ -38,7 +38,9 @@ fn doc(uid: u32, mailbox: &str) -> IndexedDoc {
 fn move_document_carrega_a_carga_de_busca() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SqliteIndexStore::open(tmp.path().join("idx.db")).unwrap();
-    store.save_document_full("INBOX", &doc(7, "INBOX"), 0, false).unwrap();
+    store
+        .save_document_full("INBOX", &doc(7, "INBOX"), 0, false)
+        .unwrap();
 
     // O envelope do destino é fresco (flags do arquivo); a carga vem da origem.
     let mut envelope = doc(9, "Archive");
@@ -50,7 +52,10 @@ fn move_document_carrega_a_carga_de_busca() {
     let carried = store
         .move_document("INBOX", 7, "Archive", &envelope, false)
         .unwrap();
-    assert!(carried, "havia documento de origem: a carga foi transferida");
+    assert!(
+        carried,
+        "havia documento de origem: a carga foi transferida"
+    );
 
     let achados = store.search_bm25("Archive", "jerimum", 10).unwrap();
     assert_eq!(achados.len(), 1, "BM25 acha o termo no destino");

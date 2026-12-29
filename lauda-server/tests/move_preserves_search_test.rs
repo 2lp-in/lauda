@@ -81,7 +81,10 @@ async fn movida_continua_achavel_por_bm25_no_destino() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(pronta, "a mensagem indexada tem que aparecer na busca da INBOX");
+    assert!(
+        pronta,
+        "a mensagem indexada tem que aparecer na busca da INBOX"
+    );
 
     backend
         .move_message("lumen", "INBOX", "Archive", 100)
