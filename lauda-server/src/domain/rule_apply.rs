@@ -2,7 +2,7 @@
 //! e jobs de aplicação com progresso, cancelamento e relatório.
 //!
 //! O motor de avaliação é puro e mora em `lauda_types::rule_apply`;
-//! aqui ficam a coleta paginada de envelopes pela porta existente, o
+//! aqui ficam a coleta de envelopes numa única listagem (#314), o
 //! registro de jobs em memória (no `AppState`) e a execução mensagem a
 //! mensagem pelas operações existentes do backend (`move_message`,
 //! `delete_message`, `mark_message_read`) — as mesmas da interface,
@@ -53,29 +53,15 @@ impl std::fmt::Display for RuleApplyError {
 
 impl std::error::Error for RuleApplyError {}
 
-const PAGE_SIZE: usize = 500;
-
-/// Coleta todos os envelopes de uma caixa pela listagem paginada da
-/// porta existente.
+/// Coleta todos os envelopes de uma caixa numa única chamada de
+/// listagem (#314): desde o #313 a listagem é servida do índice, e a
+/// coleta quer a caixa inteira — paginar só multiplicava consultas.
 pub async fn collect_envelopes(
     backend: &dyn MailBackend,
     username: &str,
     mailbox: &str,
 ) -> Result<Vec<lauda_types::MessageEnvelope>, BackendError> {
-    let mut all = Vec::new();
-    let mut offset = 0usize;
-    loop {
-        let page = backend
-            .list_messages(username, mailbox, Some(PAGE_SIZE), Some(offset))
-            .await?;
-        let n = page.len();
-        all.extend(page);
-        if n < PAGE_SIZE {
-            break;
-        }
-        offset += n;
-    }
-    Ok(all)
+    backend.list_messages(username, mailbox, None, None).await
 }
 
 /// Prévia da aplicação sobre uma caixa: contagens por regra, regras
