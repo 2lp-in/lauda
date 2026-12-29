@@ -929,7 +929,9 @@ async fn previa_coleta_a_caixa_numa_chamada_so() {
         list_calls: list_calls.clone(),
     };
 
-    let preview = preview_rule_apply(&backend, "lumen", "INBOX").await.unwrap();
+    let preview = preview_rule_apply(&backend, "lumen", "INBOX")
+        .await
+        .unwrap();
     assert_eq!(preview.total_varridas, 501);
     assert_eq!(preview.sem_regra, 501);
     assert_eq!(
