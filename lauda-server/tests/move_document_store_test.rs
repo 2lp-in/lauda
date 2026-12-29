@@ -100,3 +100,62 @@ fn move_document_sem_origem_grava_so_o_envelope() {
         "o envelope do destino foi gravado mesmo sem origem"
     );
 }
+
+#[test]
+fn move_document_mesma_caixa_uid_novo_apaga_a_origem() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SqliteIndexStore::open(tmp.path().join("idx.db")).unwrap();
+    store
+        .save_document_full("INBOX", &doc(7, "INBOX"), 0, false)
+        .unwrap();
+
+    let carried = store
+        .move_document("INBOX", 7, "INBOX", &doc(9, "INBOX"), false)
+        .unwrap();
+    assert!(carried);
+
+    let achados = store.search_bm25("INBOX", "jerimum", 10).unwrap();
+    assert_eq!(achados.len(), 1, "só o destino responde na mesma caixa");
+    assert_eq!(achados[0].uid, 9, "a origem (uid 7) foi apagada");
+}
+
+#[test]
+fn move_document_outra_caixa_mesmo_uid_apaga_a_origem() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SqliteIndexStore::open(tmp.path().join("idx.db")).unwrap();
+    store
+        .save_document_full("INBOX", &doc(7, "INBOX"), 0, false)
+        .unwrap();
+
+    let carried = store
+        .move_document("INBOX", 7, "Archive", &doc(7, "Archive"), false)
+        .unwrap();
+    assert!(carried);
+
+    let origem = store.search_bm25("INBOX", "jerimum", 10).unwrap();
+    assert_eq!(origem.len(), 0, "a origem foi apagada mesmo com uid igual");
+    let destino = store.search_bm25("Archive", "jerimum", 10).unwrap();
+    assert_eq!(destino.len(), 1);
+    assert_eq!(destino[0].uid, 7);
+}
+
+#[test]
+fn move_document_alimenta_o_indice_vetorial_em_ram() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SqliteIndexStore::open_with_max_vectors(tmp.path().join("idx.db"), 10).unwrap();
+    store
+        .save_document_full("INBOX", &doc(7, "INBOX"), 0, false)
+        .unwrap();
+    assert_eq!(store.vector_index_len("INBOX"), 1);
+
+    store
+        .move_document("INBOX", 7, "Archive", &doc(9, "Archive"), false)
+        .unwrap();
+
+    assert_eq!(store.vector_index_len("INBOX"), 0, "o vetor sai da origem");
+    assert_eq!(
+        store.vector_index_len("Archive"),
+        1,
+        "o vetor entra no destino"
+    );
+}
