@@ -456,3 +456,355 @@ async fn sem_indice_listagem_e_erro_alto() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn backfill_crypto_preenche_documentos_antigos() {
+    // #313, fase 7: os documentos indexados antes de as colunas crypto_*
+    // existirem têm os sinais NULL; o backfill de subida os preenche a
+    // partir dos cabeçalhos em disco. Fixture grava os documentos direto
+    // na store (sem crypto) e chama o backfill pela API pública.
+    let (_tmp, backend) = backend_with_inbox();
+    let root = _tmp.path();
+    write_inbox(
+        root,
+        1,
+        100,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "AntigaAutocrypt",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "Autocrypt: addr=a@2lp.in; type=p; prefer-encrypt=mutual; keydata=AAAA\n",
+        ),
+    );
+    // O cabeçalho decisivo fica além de 1280 bytes de enchimento: um
+    // limite de leitura curto demais (mutante do 256 * 1024) o perde.
+    let pad = "a".repeat(3000);
+    write_inbox(
+        root,
+        2,
+        101,
+        "",
+        &eml(
+            "b@2lp.in",
+            "l@lohn.in",
+            "AntigaDecifrada",
+            "Mon, 05 Oct 2026 11:00:00 +0000",
+            &format!("X-Pad: {pad}\nX-Ishcondidim-Decrypted: verified=pass\n"),
+        ),
+    );
+    {
+        let store = lauda_server::adapters::sqlite_index::SqliteIndexStore::open(
+            root.join(".lauda_index.db"),
+        )
+        .unwrap();
+        // O `has_autocrypt` é coluna anterior (#179, com backfill
+        // próprio): o documento com Autocrypt já o traz preenchido; o
+        // que falta nos dois é só o trio crypto_* deste ciclo.
+        for (uid, subject, autocrypt) in [
+            (100, "AntigaAutocrypt", true),
+            (101, "AntigaDecifrada", false),
+        ] {
+            let doc = lauda_index::IndexedDoc {
+                uid,
+                mailbox: "INBOX".to_string(),
+                sender: "a@2lp.in".to_string(),
+                subject: subject.to_string(),
+                date: "2026-10-05T12:00:00Z".to_string(),
+                is_read: false,
+                is_flagged: false,
+                has_attachments: false,
+                subject_terms: Default::default(),
+                sender_terms: Default::default(),
+                term_frequencies: Default::default(),
+                doc_len: 0,
+                recipients_to: "l@lohn.in".to_string(),
+                recipients_cc: String::new(),
+                segment_embeddings: Vec::new(),
+            };
+            store
+                .save_document_full("INBOX", &doc, 0, autocrypt)
+                .unwrap();
+        }
+    }
+
+    let filled = backend.backfill_crypto_once().await;
+    assert_eq!(filled, 2, "os dois documentos antigos preenchidos");
+
+    let msgs = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
+    let ac = msgs
+        .iter()
+        .find(|m| m.subject == "AntigaAutocrypt")
+        .unwrap();
+    assert!(
+        ac.crypto_meta
+            .as_ref()
+            .expect("crypto presente")
+            .has_autocrypt
+    );
+    let dec = msgs
+        .iter()
+        .find(|m| m.subject == "AntigaDecifrada")
+        .unwrap();
+    let meta = dec.crypto_meta.as_ref().expect("crypto presente");
+    assert!(meta.is_encrypted);
+    assert_eq!(
+        meta.signature_status,
+        lauda_types::message::SignatureStatus::Valid
+    );
+}
+
+#[tokio::test]
+async fn nomes_de_caixa_em_minusculas_caem_na_caixa_canonica() {
+    // #313, fase 7: o nome canônico é a chave do índice — mover pra
+    // "sent" minúsculo e listar "Sent" tem que achar a mensagem (sem a
+    // canonicalização, o documento nasce sob a grafia errada e some).
+    let (_tmp, backend) = backend_with_inbox();
+    let root = _tmp.path();
+    for (seq, uid) in [(1, 100), (2, 101), (3, 102), (4, 103)] {
+        write_inbox(
+            root,
+            seq,
+            uid,
+            "",
+            &eml(
+                "a@2lp.in",
+                "l@lohn.in",
+                &format!("Msg{uid}"),
+                "Mon, 05 Oct 2026 10:00:00 +0000",
+                "",
+            ),
+        );
+    }
+    backend.sync_all_mailboxes_once().await;
+
+    // A consulta também canonicaliza: "inbox" acha a INBOX.
+    let inbox = backend
+        .list_messages("lumen", "inbox", None, None)
+        .await
+        .unwrap();
+    assert_eq!(inbox.len(), 4);
+
+    backend
+        .move_message("lumen", "INBOX", "sent", 100)
+        .await
+        .unwrap();
+    backend
+        .move_message("lumen", "INBOX", "drafts", 101)
+        .await
+        .unwrap();
+    backend
+        .move_message("lumen", "INBOX", "trash", 102)
+        .await
+        .unwrap();
+    backend
+        .move_message("lumen", "INBOX", "junk", 103)
+        .await
+        .unwrap();
+
+    // O uid no destino é o do mapa da caixa de destino; a identidade da
+    // mensagem aqui é o assunto.
+    for (caixa, uid) in [
+        ("Sent", 100),
+        ("Drafts", 101),
+        ("Trash", 102),
+        ("Junk", 103),
+    ] {
+        let msgs = backend
+            .list_messages("lumen", caixa, None, None)
+            .await
+            .unwrap();
+        assert!(
+            msgs.iter().any(|m| m.subject == format!("Msg{uid}")),
+            "Msg{uid} aparece na listagem de {caixa}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn anexo_heuristico_so_em_multipart_nao_alternativo() {
+    // #313, fase 7: o heurístico da listagem (o mesmo do código antigo)
+    // é multipart E não-alternativo. Texto puro e multipart/alternative
+    // movidos NÃO ganham has_attachments.
+    let (_tmp, backend) = backend_with_inbox();
+    let root = _tmp.path();
+    write_inbox(
+        root,
+        1,
+        100,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "Pura",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "",
+        ),
+    );
+    let alternativa = "From: a@2lp.in\nTo: l@lohn.in\nSubject: Alternativa\nDate: Mon, 05 Oct 2026 11:00:00 +0000\nContent-Type: multipart/alternative; boundary=\"bb\"\n\n--bb\nContent-Type: text/plain\n\ntexto\n--bb\nContent-Type: text/html\n\n<p>texto</p>\n--bb--\n";
+    write_inbox(root, 2, 101, "", alternativa);
+    backend.sync_all_mailboxes_once().await;
+
+    backend
+        .move_message("lumen", "INBOX", "Trash", 100)
+        .await
+        .unwrap();
+    backend
+        .move_message("lumen", "INBOX", "Trash", 101)
+        .await
+        .unwrap();
+
+    let msgs = backend
+        .list_messages("lumen", "Trash", None, None)
+        .await
+        .unwrap();
+    let pura = msgs.iter().find(|m| m.subject == "Pura").unwrap();
+    assert!(!pura.has_attachments, "texto puro não tem anexo");
+    let alt = msgs.iter().find(|m| m.subject == "Alternativa").unwrap();
+    assert!(!alt.has_attachments, "multipart/alternative não tem anexo");
+}
+
+#[tokio::test]
+async fn crypto_meta_ausente_sem_sinais_e_presente_so_com_autocrypt() {
+    // #313, fase 7: sem sinal nenhum, o envelope não carrega crypto;
+    // com só o Autocrypt (documento examinado, crypto_present = 0),
+    // carrega — o sinal antigo não se perde.
+    let (_tmp, backend) = backend_with_inbox();
+    let root = _tmp.path();
+    write_inbox(
+        root,
+        1,
+        100,
+        "",
+        &eml(
+            "a@2lp.in",
+            "l@lohn.in",
+            "SemCrypto",
+            "Mon, 05 Oct 2026 10:00:00 +0000",
+            "",
+        ),
+    );
+    backend.sync_all_mailboxes_once().await;
+    {
+        let store = lauda_server::adapters::sqlite_index::SqliteIndexStore::open(
+            root.join(".lauda_index.db"),
+        )
+        .unwrap();
+        let doc = lauda_index::IndexedDoc {
+            uid: 102,
+            mailbox: "INBOX".to_string(),
+            sender: "a@2lp.in".to_string(),
+            subject: "SoAutocrypt".to_string(),
+            date: "2026-10-05T12:00:00Z".to_string(),
+            is_read: false,
+            is_flagged: false,
+            has_attachments: false,
+            subject_terms: Default::default(),
+            sender_terms: Default::default(),
+            term_frequencies: Default::default(),
+            doc_len: 0,
+            recipients_to: "l@lohn.in".to_string(),
+            recipients_cc: String::new(),
+            segment_embeddings: Vec::new(),
+        };
+        store.save_document_full("INBOX", &doc, 0, true).unwrap();
+        // Examinado, sem meta de criptografia: crypto_present = 0.
+        store.save_crypto_metadata("INBOX", 102, None).unwrap();
+        // Assinatura inválida gravada: o envelope reconstrói o status.
+        let mut doc_inv = doc.clone();
+        doc_inv.uid = 103;
+        doc_inv.subject = "AssinaturaInvalida".to_string();
+        store
+            .save_document_full("INBOX", &doc_inv, 0, false)
+            .unwrap();
+        let meta_inv = lauda_types::message::CryptoMeta {
+            is_encrypted: true,
+            signature_status: lauda_types::message::SignatureStatus::Invalid,
+            signer_key_id: None,
+            verified_sender: None,
+            security_word: None,
+            has_autocrypt: false,
+        };
+        store
+            .save_crypto_metadata("INBOX", 103, Some(&meta_inv))
+            .unwrap();
+    }
+
+    let msgs = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
+    let plain = msgs.iter().find(|m| m.subject == "SemCrypto").unwrap();
+    assert!(plain.crypto_meta.is_none(), "sem sinais, sem crypto_meta");
+    let ac = msgs.iter().find(|m| m.subject == "SoAutocrypt").unwrap();
+    let meta = ac.crypto_meta.as_ref().expect("autocrypt basta");
+    assert!(meta.has_autocrypt);
+    assert!(!meta.is_encrypted);
+    let inv = msgs
+        .iter()
+        .find(|m| m.subject == "AssinaturaInvalida")
+        .unwrap();
+    let meta = inv.crypto_meta.as_ref().expect("crypto presente");
+    assert!(meta.is_encrypted);
+    assert_eq!(
+        meta.signature_status,
+        lauda_types::message::SignatureStatus::Invalid
+    );
+}
+
+#[tokio::test]
+async fn thread_id_da_coluna_quando_presente_e_recalculado_quando_vazio() {
+    // #313, fase 7: thread_id gravado na coluna é o do envelope; coluna
+    // vazia recalcula pelos metadados (mesmo resultado do documento
+    // cuja coluna nunca foi preenchida).
+    let (_tmp, backend) = backend_with_inbox();
+    let root = _tmp.path();
+    {
+        let store = lauda_server::adapters::sqlite_index::SqliteIndexStore::open(
+            root.join(".lauda_index.db"),
+        )
+        .unwrap();
+        for uid in [100, 101] {
+            let doc = lauda_index::IndexedDoc {
+                uid,
+                mailbox: "INBOX".to_string(),
+                sender: "a@2lp.in".to_string(),
+                subject: format!("T{uid}"),
+                date: "2026-10-05T12:00:00Z".to_string(),
+                is_read: false,
+                is_flagged: false,
+                has_attachments: false,
+                subject_terms: Default::default(),
+                sender_terms: Default::default(),
+                term_frequencies: Default::default(),
+                doc_len: 0,
+                recipients_to: "l@lohn.in".to_string(),
+                recipients_cc: String::new(),
+                segment_embeddings: Vec::new(),
+            };
+            store.save_document_full("INBOX", &doc, 0, false).unwrap();
+        }
+        store
+            .save_thread_metadata("INBOX", 100, Some("<raiz@x>"), None, &[], "tid-gravado")
+            .unwrap();
+        store
+            .save_thread_metadata("INBOX", 101, Some("<raiz@x>"), None, &[], "")
+            .unwrap();
+    }
+
+    let msgs = backend
+        .list_messages("lumen", "INBOX", None, None)
+        .await
+        .unwrap();
+    let gravado = msgs.iter().find(|m| m.subject == "T100").unwrap();
+    assert_eq!(gravado.thread_id.as_deref(), Some("tid-gravado"));
+    let vazio = msgs.iter().find(|m| m.subject == "T101").unwrap();
+    assert!(
+        vazio.thread_id.as_deref().is_some_and(|t| !t.is_empty()),
+        "thread recalculada não é vazia"
+    );
+}

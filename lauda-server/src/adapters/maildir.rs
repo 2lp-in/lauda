@@ -3731,3 +3731,65 @@ impl MaildirBackend {
         None
     }
 }
+
+#[cfg(test)]
+mod tests_313 {
+    use super::*;
+
+    /// #313, fase 7: o reparo de flags da reconciliação conserta no
+    /// índice as flags que divergem dos nomes de arquivo (a divergência
+    /// clássica dos documentos movidos). Sem o reparo, a listagem — que
+    /// lê o índice — mostraria as flags erradas.
+    #[test]
+    fn reparo_de_flags_conserta_divergencia_do_indice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
+        std::fs::create_dir_all(base.join("cur")).unwrap();
+        std::fs::create_dir_all(base.join("new")).unwrap();
+        std::fs::write(
+            base.join("cur").join("1728000001.M1P1.test:2,SF"),
+            "From: a@2lp.in\nSubject: X\n\ncorpo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("dovecot-uidlist"),
+            "3 V1728000000 N100 Gabcdef\n100 :1728000001.M1P1.test\n",
+        )
+        .unwrap();
+        let backend = MaildirBackend::new(&base);
+        let store = SqliteIndexStore::open(base.join(".lauda_index.db")).unwrap();
+        let doc = lauda_index::IndexedDoc {
+            uid: 100,
+            mailbox: "INBOX".to_string(),
+            sender: "a@2lp.in".to_string(),
+            subject: "X".to_string(),
+            date: "2026-10-05T12:00:00Z".to_string(),
+            is_read: false,
+            is_flagged: false,
+            has_attachments: false,
+            subject_terms: Default::default(),
+            sender_terms: Default::default(),
+            term_frequencies: Default::default(),
+            doc_len: 0,
+            recipients_to: "l@lohn.in".to_string(),
+            recipients_cc: String::new(),
+            segment_embeddings: Vec::new(),
+        };
+        store.save_document_full("INBOX", &doc, 0, false).unwrap();
+
+        backend.repair_flags_for_box(&store, "INBOX", &base);
+
+        let rows = store.list_envelopes("INBOX", None, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_read, "S do nome de arquivo vira is_read");
+        assert!(rows[0].is_flagged, "F do nome de arquivo vira is_flagged");
+
+        // O retorno da store conta as linhas reparadas: divergindo de
+        // novo, repara 1; convergido, 0.
+        store.save_document_full("INBOX", &doc, 0, false).unwrap();
+        let repaired = store.repair_flags("INBOX", &[(100, true, true)]).unwrap();
+        assert_eq!(repaired, 1);
+        let repaired = store.repair_flags("INBOX", &[(100, true, true)]).unwrap();
+        assert_eq!(repaired, 0);
+    }
+}
