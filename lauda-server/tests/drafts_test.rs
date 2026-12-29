@@ -97,7 +97,7 @@ async fn test_drafts_crud_atomic_edit_send_conflict_and_validation() {
     let svc_org = token_store
         .create_token("lumen", "blau-org", ServiceTokenScope::Organize, Some(30))
         .unwrap();
-    let app = app_router_with_service_tokens(backend, TEST_SECRET, token_store);
+    let app = app_router_with_service_tokens(backend.clone(), TEST_SECRET, token_store);
     let jwt = login(&app).await;
 
     // 1. Criar rascunho sem destinatario (permitido salvar: 201)
@@ -194,7 +194,9 @@ async fn test_drafts_crud_atomic_edit_send_conflict_and_validation() {
     .unwrap();
     assert_eq!(drafts.len(), 1);
 
-    // Rascunho nao conta como nao lido em /mailboxes
+    // Rascunho nao conta como nao lido em /mailboxes.
+    // #313: os contadores vêm do índice — ingere o rascunho antes.
+    backend.sync_all_mailboxes_once().await;
     let boxes_req = Request::builder()
         .method("GET")
         .uri("/mailboxes")

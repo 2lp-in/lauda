@@ -15,6 +15,32 @@ pub struct ReconcileResult {
     pub to_remove: Vec<u32>,
 }
 
+/// Linha de `indexed_documents` com tudo que o `MessageEnvelope` de
+/// listagem precisa (#313): a listagem lê daqui, nunca do Maildir.
+/// `crypto_*` são `None` enquanto o documento não foi preenchido pela
+/// ingestão ou pelo backfill de subida.
+#[derive(Debug, Clone)]
+pub struct EnvelopeRow {
+    pub mailbox: String,
+    pub uid: u32,
+    pub subject: String,
+    pub sender: String,
+    pub date: String,
+    pub is_read: bool,
+    pub is_flagged: bool,
+    pub has_attachments: bool,
+    pub recipients_to: String,
+    pub recipients_cc: String,
+    pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references_json: Option<String>,
+    pub thread_id: Option<String>,
+    pub has_autocrypt: bool,
+    pub crypto_present: Option<bool>,
+    pub crypto_encrypted: Option<bool>,
+    pub crypto_signature: Option<String>,
+}
+
 /// Codifica vetores de segmentos em um BLOB binário compacto auto-descritivo (V2).
 /// Layout V2: [b'V', b'2', dim: u16 le] seguido de N * (1 byte kind + dim * 4 floats little-endian).
 pub fn encode_segment_embeddings(embeddings: &[(SegmentKind, Vec<f32>)]) -> Vec<u8> {
@@ -486,6 +512,13 @@ impl SqliteIndexStore {
             // nasce com '' e o backfill único preenche a partir dos arquivos.
             "ALTER TABLE indexed_documents ADD COLUMN recipients_to TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE indexed_documents ADD COLUMN recipients_cc TEXT NOT NULL DEFAULT ''",
+            // Sinais de criptografia do envelope (#313): a listagem servida
+            // do índice reconstrói o CryptoMeta sem tocar o disco. NULL =
+            // ainda não preenchido (backfill de subida preenche); os três
+            // valores juntos distinguem "sem crypto" de "não sei ainda".
+            "ALTER TABLE indexed_documents ADD COLUMN crypto_present INTEGER",
+            "ALTER TABLE indexed_documents ADD COLUMN crypto_encrypted INTEGER",
+            "ALTER TABLE indexed_documents ADD COLUMN crypto_signature TEXT",
         ] {
             let _ = conn.execute(alter_sql, []);
         }
@@ -2052,6 +2085,204 @@ impl SqliteIndexStore {
             "UPDATE indexed_documents SET is_read = ?1 WHERE mailbox = ?2 AND uid = ?3",
             params![if is_read { 1 } else { 0 }, mailbox, uid],
         )
+    }
+
+    /// Espelho de `update_read_flag` para a marca de estrela (#313):
+    /// `mark_message_flagged` renomeia o arquivo e, sem isto, o índice
+    /// nunca ficava sabendo.
+    pub fn update_flagged_flag(
+        &self,
+        mailbox: &str,
+        uid: u32,
+        is_flagged: bool,
+    ) -> Result<usize, rusqlite::Error> {
+        let conn = self.write_conn.lock().unwrap();
+        conn.execute(
+            "UPDATE indexed_documents SET is_flagged = ?1 WHERE mailbox = ?2 AND uid = ?3",
+            params![if is_flagged { 1 } else { 0 }, mailbox, uid],
+        )
+    }
+
+    /// Grava os sinais de criptografia do envelope (#313) a partir do
+    /// `CryptoMeta` extraído dos cabeçalhos na ingestão. `None` grava
+    /// `crypto_present = 0` (o documento foi examinado e não tem crypto),
+    /// o que o distingue do `NULL` de "ainda não preenchido".
+    pub fn save_crypto_metadata(
+        &self,
+        mailbox: &str,
+        uid: u32,
+        meta: Option<&lauda_types::message::CryptoMeta>,
+    ) -> Result<(), rusqlite::Error> {
+        use lauda_types::message::SignatureStatus;
+        let (present, encrypted, signature): (i64, Option<i64>, Option<&str>) = match meta {
+            None => (0, None, None),
+            Some(m) => (
+                1,
+                Some(if m.is_encrypted { 1 } else { 0 }),
+                Some(match m.signature_status {
+                    SignatureStatus::Valid => "valid",
+                    SignatureStatus::Invalid => "invalid",
+                    SignatureStatus::None => "none",
+                }),
+            ),
+        };
+        let conn = self.write_conn.lock().unwrap();
+        conn.execute(
+            "UPDATE indexed_documents
+             SET crypto_present = ?1, crypto_encrypted = ?2, crypto_signature = ?3
+             WHERE mailbox = ?4 AND uid = ?5",
+            params![present, encrypted, signature, mailbox, uid],
+        )?;
+        Ok(())
+    }
+
+    /// UIDs de uma caixa cujos sinais de criptografia ainda não foram
+    /// preenchidos (`crypto_present IS NULL`) — a fila do backfill de
+    /// subida do #313.
+    pub fn uids_missing_crypto(&self, mailbox: &str) -> Result<Vec<u32>, rusqlite::Error> {
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT uid FROM indexed_documents WHERE mailbox = ?1 AND crypto_present IS NULL",
+        )?;
+        let rows = stmt.query_map(params![mailbox], |row| row.get::<_, i64>(0))?;
+        rows.map(|r| r.map(|v| v as u32)).collect()
+    }
+
+    /// Contadores por caixa direto do índice (#313):
+    /// `(mailbox, total, não lidas)`.
+    pub fn mailbox_counts(&self) -> Result<Vec<(String, u32, u32)>, rusqlite::Error> {
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT mailbox, COUNT(*), COALESCE(SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END), 0)
+             FROM indexed_documents GROUP BY mailbox",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)? as u32,
+                row.get::<_, i64>(2)? as u32,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    const ENVELOPE_COLUMNS: &str = "mailbox, uid, subject, sender, date, is_read, is_flagged, \
+        has_attachments, recipients_to, recipients_cc, message_id, in_reply_to, \
+        references_json, thread_id, has_autocrypt, crypto_present, crypto_encrypted, \
+        crypto_signature";
+
+    fn row_to_envelope(row: &rusqlite::Row<'_>) -> Result<EnvelopeRow, rusqlite::Error> {
+        Ok(EnvelopeRow {
+            mailbox: row.get(0)?,
+            uid: row.get::<_, i64>(1)? as u32,
+            subject: row.get(2)?,
+            sender: row.get(3)?,
+            date: row.get(4)?,
+            is_read: row.get::<_, i64>(5)? != 0,
+            is_flagged: row.get::<_, i64>(6)? != 0,
+            has_attachments: row.get::<_, i64>(7)? != 0,
+            recipients_to: row.get(8)?,
+            recipients_cc: row.get(9)?,
+            message_id: row.get(10)?,
+            in_reply_to: row.get(11)?,
+            references_json: row.get(12)?,
+            thread_id: row.get(13)?,
+            has_autocrypt: row.get::<_, i64>(14)? != 0,
+            crypto_present: row.get::<_, Option<i64>>(15)?.map(|v| v != 0),
+            crypto_encrypted: row.get::<_, Option<i64>>(16)?.map(|v| v != 0),
+            crypto_signature: row.get(17)?,
+        })
+    }
+
+    /// Envelopes de uma caixa para a listagem (#313), na ordem do
+    /// contrato: `uid DESC` (a coluna `mtime` é vestigial — gravada 0 —
+    /// e não ordena nada). Paginação no SQL: `limit`/`offset` poupam a
+    /// leitura, ao contrário da varredura de disco anterior.
+    pub fn list_envelopes(
+        &self,
+        mailbox: &str,
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Vec<EnvelopeRow>, rusqlite::Error> {
+        let conn = self.read_conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {} FROM indexed_documents WHERE mailbox = ?1 \
+             ORDER BY uid DESC LIMIT ?2 OFFSET ?3",
+            Self::ENVELOPE_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                mailbox,
+                limit.map(|l| l as i64).unwrap_or(-1),
+                offset as i64
+            ],
+            Self::row_to_envelope,
+        )?;
+        rows.collect()
+    }
+
+    /// Envelopes da caixa virtual `All` (#313): o conjunto das caixas
+    /// dadas, na ordem que o caminho de disco produzia em memória —
+    /// `date DESC, uid DESC, mailbox ASC`.
+    pub fn list_envelopes_all(
+        &self,
+        mailboxes: &[&str],
+        limit: Option<usize>,
+        offset: usize,
+    ) -> Result<Vec<EnvelopeRow>, rusqlite::Error> {
+        if mailboxes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders: Vec<String> = (1..=mailboxes.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT {} FROM indexed_documents WHERE mailbox IN ({}) \
+             ORDER BY date DESC, uid DESC, mailbox ASC LIMIT ?{} OFFSET ?{}",
+            Self::ENVELOPE_COLUMNS,
+            placeholders.join(", "),
+            mailboxes.len() + 1,
+            mailboxes.len() + 2
+        );
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut values: Vec<rusqlite::types::Value> = mailboxes
+            .iter()
+            .map(|m| rusqlite::types::Value::Text((*m).to_string()))
+            .collect();
+        values.push(limit.map(|l| l as i64).unwrap_or(-1).into());
+        values.push((offset as i64).into());
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), Self::row_to_envelope)?;
+        rows.collect()
+    }
+
+    /// Repara `is_read`/`is_flagged` dos documentos de uma caixa a
+    /// partir das flags verdadeiras dos arquivos (#313): documentos
+    /// movidos por caminhos que gravavam flags fixas divergem do disco,
+    /// e a reconciliação é quem devolve o índice à verdade. Só toca
+    /// linhas divergentes. Devolve quantas linhas foram reparadas.
+    pub fn repair_flags(
+        &self,
+        mailbox: &str,
+        flags: &[(u32, bool, bool)],
+    ) -> Result<usize, rusqlite::Error> {
+        let mut conn = self.write_conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut repaired = 0usize;
+        for &(uid, is_read, is_flagged) in flags {
+            repaired += tx.execute(
+                "UPDATE indexed_documents SET is_read = ?1, is_flagged = ?2
+                 WHERE mailbox = ?3 AND uid = ?4
+                   AND (is_read != ?1 OR is_flagged != ?2)",
+                params![
+                    if is_read { 1 } else { 0 },
+                    if is_flagged { 1 } else { 0 },
+                    mailbox,
+                    uid
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(repaired)
     }
 
     #[cfg(test)]

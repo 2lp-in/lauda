@@ -15,7 +15,7 @@ use lauda_types::{
 };
 use mail_parser::{Address, MessageParser, MimeHeaders};
 
-use crate::adapters::sqlite_index::SqliteIndexStore;
+use crate::adapters::sqlite_index::{EnvelopeRow, SqliteIndexStore};
 use crate::domain::ports::{BackendError, MailBackend};
 
 /// Caixas padrão mantidas no índice SQLite pelo indexador contínuo e pelo watcher.
@@ -577,6 +577,94 @@ impl MaildirBackend {
     /// a cada restart depois de concluída. Se o processo cair no meio, a
     /// próxima subida refaz do início sem dano. Retorna quantos documentos
     /// foram marcados nesta execução.
+    /// Repara as flags (`is_read`/`is_flagged`) do índice de uma caixa
+    /// a partir dos nomes de arquivo (#313). É caminho da ingestão —
+    /// quem pode tocar o disco é ela. Só linhas divergentes são tocadas
+    /// (a divergência clássica: documento movido por código que gravava
+    /// flags fixas no destino).
+    fn repair_flags_for_box(&self, store: &SqliteIndexStore, mailbox: &str, dir: &Path) {
+        let (prefix_to_uid, _) = self.load_uid_maps(dir);
+        let mut flags: Vec<(u32, bool, bool)> = Vec::new();
+        for sub in ["new", "cur"] {
+            let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let prefix = Self::extract_prefix(&fname);
+                if let Some(&uid) = prefix_to_uid.get(prefix) {
+                    let (is_read, is_flagged) = Self::parse_maildir_flags(sub, &fname);
+                    flags.push((uid, is_read, is_flagged));
+                }
+            }
+        }
+        if !flags.is_empty() {
+            let _ = store.repair_flags(mailbox, &flags);
+        }
+    }
+
+    /// Backfill único dos sinais de criptografia (#313) dos documentos
+    /// indexados antes de as colunas `crypto_*` existirem. Mesmo desenho
+    /// dos backfills do Autocrypt e dos destinatários: lê só os
+    /// documentos com as colunas NULL, parseia os cabeçalhos (256 KB) e
+    /// grava via UPDATE pontual, em lotes com respiro. Flag persistida
+    /// `crypto_backfill_v1_done`; idempotente.
+    pub async fn backfill_crypto_once(&self) -> usize {
+        use std::io::Read as _;
+        const FLAG: &str = "crypto_backfill_v1_done";
+        let Some(ref store) = self.sqlite_index else {
+            return 0;
+        };
+        if store.meta_flag(FLAG) {
+            return 0;
+        }
+        let mut filled = 0usize;
+        for mailbox in INDEXED_MAILBOXES {
+            let Ok(dir) = self.resolve_mailbox_dir(mailbox) else {
+                continue;
+            };
+            let Ok(mut uids) = store.uids_missing_crypto(mailbox) else {
+                continue;
+            };
+            uids.sort_unstable();
+            for chunk in uids.chunks(200) {
+                for &uid in chunk {
+                    let Some((path, _, _, _)) = Self::find_message_file_static(&dir, uid) else {
+                        continue;
+                    };
+                    let Ok(file) = std::fs::File::open(&path) else {
+                        continue;
+                    };
+                    let mut bytes = Vec::new();
+                    if file.take(256 * 1024).read_to_end(&mut bytes).is_err() {
+                        continue;
+                    }
+                    if let Some(parsed) = MessageParser::default().parse_headers(&bytes) {
+                        let meta = Self::extract_crypto_meta_from_headers(&parsed);
+                        if store
+                            .save_crypto_metadata(mailbox, uid, meta.as_ref())
+                            .is_ok()
+                        {
+                            filled += 1;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+        let _ = store.set_meta_flag(FLAG);
+        if filled > 0 {
+            tracing::info!(
+                "Backfill crypto concluído: {} documentos preenchidos",
+                filled
+            );
+        }
+        filled
+    }
+
     pub async fn backfill_autocrypt_once(&self) -> usize {
         use std::io::Read as _;
         const FLAG: &str = "autocrypt_backfill_done";
@@ -757,6 +845,16 @@ impl MaildirBackend {
                 let backend = self.clone();
                 tokio::spawn(async move {
                     backend.backfill_recipients_once().await;
+                });
+            }
+
+            // Backfill único dos sinais de criptografia dos documentos
+            // indexados antes de as colunas crypto_* existirem (#313):
+            // mesmo desenho, tarefa separada ao lado das demais.
+            {
+                let backend = self.clone();
+                tokio::spawn(async move {
+                    backend.backfill_crypto_once().await;
                 });
             }
 
@@ -970,6 +1068,21 @@ impl MaildirBackend {
             .collect::<Vec<_>>()
             .join(" ");
         (targets, cleaned)
+    }
+
+    /// Nome canônico de uma caixa para as chaves do índice (#313): as
+    /// fixas têm grafia única (`archive` e `Archive` são a mesma caixa
+    /// no disco E no índice); nomes customizados ficam como vieram.
+    fn canonical_mailbox_name(mailbox: &str) -> String {
+        match mailbox.to_uppercase().as_str() {
+            "INBOX" => "INBOX".to_string(),
+            "SENT" => "Sent".to_string(),
+            "DRAFTS" => "Drafts".to_string(),
+            "TRASH" => "Trash".to_string(),
+            "JUNK" | "SPAM" => "Junk".to_string(),
+            "ARCHIVE" => "Archive".to_string(),
+            _ => mailbox.to_string(),
+        }
     }
 
     fn canonical_mailbox_dir(&self, mailbox: &str) -> PathBuf {
@@ -1432,6 +1545,92 @@ impl MaildirBackend {
             .unwrap_or(false)
     }
 
+    /// Heurístico de anexo da listagem (o mesmo que a listagem de disco
+    /// usava): multipart que não seja só `alternative`.
+    fn has_attachments_heuristic(parsed: &mail_parser::Message) -> bool {
+        parsed
+            .content_type()
+            .map(|ct| {
+                ct.c_type.eq_ignore_ascii_case("multipart")
+                    && !ct
+                        .subtype()
+                        .map(|s| s.eq_ignore_ascii_case("alternative"))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Reconstrói o `CryptoMeta` do envelope a partir dos sinais do
+    /// índice (#313). Documento ainda não preenchido (`crypto_present`
+    /// NULL) cai no sinal do Autocrypt, como antes da coluna existir.
+    fn crypto_meta_from_index_row(row: &EnvelopeRow) -> Option<CryptoMeta> {
+        let present = row.crypto_present.unwrap_or(false);
+        if !present && !row.has_autocrypt {
+            return None;
+        }
+        Some(CryptoMeta {
+            is_encrypted: row.crypto_encrypted.unwrap_or(false),
+            signature_status: match row.crypto_signature.as_deref() {
+                Some("valid") => SignatureStatus::Valid,
+                Some("invalid") => SignatureStatus::Invalid,
+                _ => SignatureStatus::None,
+            },
+            signer_key_id: None,
+            verified_sender: None,
+            security_word: None,
+            has_autocrypt: row.has_autocrypt,
+        })
+    }
+
+    /// Monta o `MessageEnvelope` de listagem a partir da linha do
+    /// índice (#313) — sem tocar o disco. `thread_id` vem da coluna;
+    /// quando ela está vazia, recalcula pela função pura de threading
+    /// com os mesmos insumos do caminho antigo.
+    fn envelope_from_index_row(row: EnvelopeRow) -> MessageEnvelope {
+        let references: Vec<String> = row
+            .references_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        let thread_id = match row.thread_id.as_deref() {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => crate::domain::threading::resolve_thread_id(
+                row.message_id.as_deref(),
+                row.in_reply_to.as_deref(),
+                &references,
+                &row.subject,
+                &row.sender,
+            ),
+        };
+        let to = if row.recipients_to.is_empty() {
+            None
+        } else {
+            Some(row.recipients_to.clone())
+        };
+        let cc = if row.recipients_cc.is_empty() {
+            None
+        } else {
+            Some(row.recipients_cc.clone())
+        };
+        let crypto_meta = Self::crypto_meta_from_index_row(&row);
+        MessageEnvelope {
+            uid: row.uid,
+            subject: row.subject,
+            sender: row.sender,
+            date: row.date,
+            is_read: row.is_read,
+            is_flagged: row.is_flagged,
+            to,
+            cc,
+            has_attachments: row.has_attachments,
+            crypto_meta,
+            thread_id: Some(thread_id),
+            message_id: row.message_id,
+            in_reply_to: row.in_reply_to,
+            mailbox: None,
+        }
+    }
+
     fn extract_crypto_meta_from_headers(parsed: &mail_parser::Message) -> Option<CryptoMeta> {
         let mut is_encrypted = false;
         let has_autocrypt = Self::has_autocrypt_header(parsed);
@@ -1804,6 +2003,10 @@ impl MaildirBackend {
             let _ = store.remove_document(mailbox, del_uid);
         }
 
+        // Reparo de flags (#313): roda mesmo sem pendências de
+        // indexação — divergência de flag não é pendência de documento.
+        self.repair_flags_for_box(store, mailbox, dir);
+
         if reconcile.to_index.is_empty() {
             return;
         }
@@ -1854,6 +2057,11 @@ impl MaildirBackend {
                                     &[],
                                     tid,
                                 );
+                                let _ = store.save_crypto_metadata(
+                                    mailbox,
+                                    uid,
+                                    msg.envelope.crypto_meta.as_ref(),
+                                );
                             }
                         }
                         Err(err) => {
@@ -1880,11 +2088,16 @@ impl MaildirBackend {
         let Some(ref store) = self.sqlite_index else {
             return;
         };
+        // Todas as caixas indexadas (#313): a anti-entropia cobre o
+        // mesmo conjunto do loop do watcher — Junk e Drafts fora da
+        // lista deixavam a listagem dessas caixas sem ingestão.
         let boxes = [
             ("INBOX", self.base_dir.clone()),
             ("Sent", self.base_dir.join(".Sent")),
             ("Archive", self.base_dir.join(".Archive")),
             ("Trash", self.base_dir.join(".Trash")),
+            ("Junk", self.base_dir.join(".Junk")),
+            ("Drafts", self.base_dir.join(".Drafts")),
         ];
         for (box_name, dir) in boxes {
             if !dir.exists() {
@@ -1960,9 +2173,18 @@ impl MaildirBackend {
                             &refs,
                             &tid,
                         );
+                        let _ = store.save_crypto_metadata(
+                            box_name,
+                            uid,
+                            Self::extract_crypto_meta_from_headers(&parsed).as_ref(),
+                        );
                     }
                 }
             }
+            // Reparo de flags da caixa (#313): documentos movidos por
+            // caminhos que gravavam flags fixas divergem do disco; a
+            // reconciliação devolve o índice à verdade dos arquivos.
+            self.repair_flags_for_box(store, box_name, &dir);
         }
         let _ = store.backfill_threads();
     }
@@ -2082,6 +2304,22 @@ impl MailBackend for MaildirBackend {
     }
 
     async fn list_mailboxes(&self, _username: &str) -> Result<Vec<MailboxInfo>, BackendError> {
+        // Contadores do índice (#313, regra do #315): nada de varrer o
+        // Maildir por pedido. Sem índice, erro alto — nunca degradação
+        // silenciosa para varredura.
+        let store = self.sqlite_index.as_ref().ok_or_else(|| {
+            BackendError::Internal(
+                "índice indisponível: listagem de caixas exige o índice SQLite".to_string(),
+            )
+        })?;
+        let counts: std::collections::HashMap<String, (u32, u32)> = store
+            .mailbox_counts()
+            .map_err(|e| BackendError::Internal(format!("Falha ao contar pelo índice: {e}")))?
+            .into_iter()
+            .map(|(name, total, unread)| (name, (total, unread)))
+            .collect();
+        let count_of = |name: &str| counts.get(name).copied().unwrap_or((0, 0));
+
         let mut mailboxes = Vec::new();
         let candidates = vec![
             ("INBOX", self.base_dir.clone()),
@@ -2097,7 +2335,7 @@ impl MailBackend for MaildirBackend {
                 continue;
             }
 
-            let (total, unread) = Self::count_messages_in(&path);
+            let (total, unread) = count_of(name);
             mailboxes.push(MailboxInfo {
                 name: name.to_string(),
                 total_messages: total,
@@ -2105,10 +2343,11 @@ impl MailBackend for MaildirBackend {
             });
         }
 
-        // Pastas customizadas presentes em disco (ticket #221): sem esta
-        // varredura, uma pasta criada pela API não apareceria na lista.
-        for (name, path) in self.custom_mailbox_dirs() {
-            let (total, unread) = Self::count_messages_in(&path);
+        // Pastas customizadas presentes em disco (ticket #221): a
+        // enumeração continua olhando os nomes das pastas; os contadores
+        // vêm do índice, como nas fixas.
+        for (name, _path) in self.custom_mailbox_dirs() {
+            let (total, unread) = count_of(&name);
             mailboxes.push(MailboxInfo {
                 name,
                 total_messages: total,
@@ -2378,165 +2617,40 @@ impl MailBackend for MaildirBackend {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<Vec<MessageEnvelope>, BackendError> {
-        // Caixa virtual "All": agrega as caixas reais presentes, etiqueta
-        // cada envelope com a caixa de origem e ordena o conjunto por data.
+        // Envelopes do índice (#313, regra do #315): a listagem nunca
+        // varre o Maildir. Sem índice, erro alto.
+        let store = self.sqlite_index.as_ref().ok_or_else(|| {
+            BackendError::Internal(
+                "índice indisponível: listagem de mensagens exige o índice SQLite".to_string(),
+            )
+        })?;
+        let offset = offset.unwrap_or(0);
+
+        // Caixa virtual "All": o conjunto das caixas indexadas presentes,
+        // ordenado por data no SQL, cada envelope etiquetado com a origem.
         if is_virtual_all_mailbox(mailbox) {
-            let mut all: Vec<MessageEnvelope> = Vec::new();
-            for real_box in self.present_indexed_mailboxes() {
-                let mut envs =
-                    Box::pin(self.list_messages(_username, real_box, None, None)).await?;
-                for env in &mut envs {
-                    env.mailbox = Some(real_box.to_string());
-                }
-                all.append(&mut envs);
-            }
-            all.sort_by(|a, b| {
-                b.date
-                    .cmp(&a.date)
-                    .then_with(|| b.uid.cmp(&a.uid))
-                    .then_with(|| a.mailbox.cmp(&b.mailbox))
-            });
-            let off = offset.unwrap_or(0);
-            return Ok(all
+            let boxes = self.present_indexed_mailboxes();
+            let rows = store
+                .list_envelopes_all(&boxes, limit, offset)
+                .map_err(|e| BackendError::Internal(format!("Falha ao listar pelo índice: {e}")))?;
+            return Ok(rows
                 .into_iter()
-                .skip(off)
-                .take(limit.unwrap_or(usize::MAX))
+                .map(|row| {
+                    let origin = row.mailbox.clone();
+                    let mut env = Self::envelope_from_index_row(row);
+                    env.mailbox = Some(origin);
+                    env
+                })
                 .collect());
         }
 
-        let dir = self.resolve_mailbox_dir(mailbox)?;
-        let (prefix_to_uid, _) = self.load_uid_maps(&dir);
-
-        struct FileEntry {
-            path: std::path::PathBuf,
-            filename: String,
-            sub: &'static str,
-            mtime: std::time::SystemTime,
-        }
-
-        let mut entries = Vec::new();
-
-        for sub in &["new", "cur"] {
-            let sub_path = dir.join(sub);
-            if let Ok(dir_entries) = std::fs::read_dir(sub_path) {
-                for entry in dir_entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_file() {
-                        continue;
-                    }
-
-                    let filename = entry.file_name().to_string_lossy().to_string();
-                    if filename.starts_with('.') {
-                        continue;
-                    }
-
-                    let mtime = entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-
-                    entries.push(FileEntry {
-                        path,
-                        filename,
-                        sub,
-                        mtime,
-                    });
-                }
-            }
-        }
-
-        // Ordenar do mais novo para o mais antigo (mtime decrescente, secundário por filename)
-        entries.sort_by(|a, b| {
-            b.mtime
-                .cmp(&a.mtime)
-                .then_with(|| b.filename.cmp(&a.filename))
-        });
-
-        let offset = offset.unwrap_or(0);
-        let selected_entries: Vec<FileEntry> = if let Some(limit) = limit {
-            entries.into_iter().skip(offset).take(limit).collect()
-        } else {
-            entries.into_iter().skip(offset).collect()
-        };
-
-        let mut envelopes = Vec::with_capacity(selected_entries.len());
-        let mut fallback_uid = 1000u32;
-
-        for item in selected_entries {
-            let prefix = Self::extract_prefix(&item.filename);
-            let uid = prefix_to_uid.get(prefix).copied().unwrap_or_else(|| {
-                fallback_uid += 1;
-                fallback_uid
-            });
-
-            let (is_read, is_flagged) = Self::parse_maildir_flags(item.sub, &item.filename);
-
-            if let Ok(bytes) = std::fs::read(&item.path)
-                && let Some(parsed) = MessageParser::default().parse_headers(&bytes)
-            {
-                let subject = parsed.subject().unwrap_or("(Sem assunto)").to_string();
-                let sender = parsed
-                    .from()
-                    .map(Self::format_address)
-                    .unwrap_or_else(|| "Desconhecido".to_string());
-                let date = parsed.date().map(|d| d.to_rfc3339()).unwrap_or_else(|| {
-                    let datetime: chrono::DateTime<chrono::Utc> = item.mtime.into();
-                    datetime.to_rfc3339()
-                });
-
-                let (to_list, cc_list) = Self::recipients_from_headers(&parsed);
-                let to = if to_list.is_empty() {
-                    None
-                } else {
-                    Some(to_list)
-                };
-                let cc = if cc_list.is_empty() {
-                    None
-                } else {
-                    Some(cc_list)
-                };
-                let has_attachments = parsed
-                    .content_type()
-                    .map(|ct| {
-                        ct.c_type.eq_ignore_ascii_case("multipart")
-                            && !ct
-                                .subtype()
-                                .map(|s| s.eq_ignore_ascii_case("alternative"))
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-
-                let crypto_meta = Self::extract_crypto_meta_from_headers(&parsed);
-                let (message_id, in_reply_to, references) =
-                    crate::domain::threading::extract_threading_headers(&parsed);
-                let thread_id = Some(crate::domain::threading::resolve_thread_id(
-                    message_id.as_deref(),
-                    in_reply_to.as_deref(),
-                    &references,
-                    &subject,
-                    &sender,
-                ));
-
-                envelopes.push(MessageEnvelope {
-                    uid,
-                    subject,
-                    sender,
-                    date,
-                    is_read,
-                    is_flagged,
-                    to,
-                    cc,
-                    has_attachments,
-                    crypto_meta,
-                    thread_id,
-                    message_id,
-                    in_reply_to,
-                    mailbox: None,
-                });
-            }
-        }
-
-        Ok(envelopes)
+        let rows = store
+            .list_envelopes(&Self::canonical_mailbox_name(mailbox), limit, offset)
+            .map_err(|e| BackendError::Internal(format!("Falha ao listar pelo índice: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(Self::envelope_from_index_row)
+            .collect())
     }
 
     async fn get_message(
@@ -2951,7 +3065,7 @@ impl MailBackend for MaildirBackend {
             .map_err(|e| BackendError::Internal(e.to_string()))?;
         Self::invalidate_cache_static(&dir);
         if let Some(ref store) = self.sqlite_index {
-            let _ = store.update_read_flag(mailbox, uid, read);
+            let _ = store.update_read_flag(&Self::canonical_mailbox_name(mailbox), uid, read);
         }
         Ok(())
     }
@@ -2966,33 +3080,28 @@ impl MailBackend for MaildirBackend {
             let real_box = self.resolve_unique_box_for_uid(uid)?;
             return Box::pin(self.delete_message(_username, &real_box, uid)).await;
         }
+        // Fora da lixeira, excluir É mover pra lixeira (#313): delega
+        // pro move_message, que mantém o índice completo no destino —
+        // a cópia local antiga desta lógica só removia o documento da
+        // origem e a mensagem sumia da lixeira até a próxima ingestão.
+        if !mailbox.eq_ignore_ascii_case("Trash") {
+            return self.move_message(_username, mailbox, "Trash", uid).await;
+        }
         let dir = self.resolve_mailbox_dir(mailbox)?;
-        let (file_path, filename, _, _) = self.find_message_file(&dir, uid).ok_or_else(|| {
+        let (file_path, _filename, _, _) = self.find_message_file(&dir, uid).ok_or_else(|| {
             BackendError::NotFound(format!(
                 "Mensagem UID {} não encontrada na caixa {}",
                 uid, mailbox
             ))
         })?;
 
-        if mailbox.eq_ignore_ascii_case("Trash") {
-            std::fs::remove_file(&file_path).map_err(|e| BackendError::Internal(e.to_string()))?;
-        } else {
-            let trash_dir = self.base_dir.join(".Trash").join("cur");
-            let _ = std::fs::create_dir_all(&trash_dir);
-            let target_path = trash_dir.join(&filename);
-            std::fs::rename(&file_path, &target_path)
-                .map_err(|e| BackendError::Internal(e.to_string()))?;
-        }
+        std::fs::remove_file(&file_path).map_err(|e| BackendError::Internal(e.to_string()))?;
 
         if let Some(ref store) = self.sqlite_index {
-            let _ = store.remove_document(mailbox, uid);
+            let _ = store.remove_document(&Self::canonical_mailbox_name(mailbox), uid);
         }
 
         Self::invalidate_cache_static(&dir);
-        if !mailbox.eq_ignore_ascii_case("Trash") {
-            Self::invalidate_cache_static(&self.base_dir.join(".Trash"));
-        }
-
         Ok(())
     }
 
@@ -3039,6 +3148,11 @@ impl MailBackend for MaildirBackend {
         std::fs::rename(&file_path, &new_path)
             .map_err(|e| BackendError::Internal(e.to_string()))?;
         Self::invalidate_cache_static(&dir);
+        // O índice é a fonte da listagem (#313): a marca tem que chegar
+        // nele, como a de lida já chegava via update_read_flag.
+        if let Some(ref store) = self.sqlite_index {
+            let _ = store.update_flagged_flag(&Self::canonical_mailbox_name(mailbox), uid, flagged);
+        }
         Ok(())
     }
 
@@ -3054,7 +3168,7 @@ impl MailBackend for MaildirBackend {
             return Box::pin(self.move_message(_username, &real_box, dest_box, uid)).await;
         }
         let src_dir = self.resolve_mailbox_dir(src_box)?;
-        let (file_path, filename, _, _) =
+        let (file_path, filename, src_is_read, src_is_flagged) =
             self.find_message_file(&src_dir, uid).ok_or_else(|| {
                 BackendError::NotFound(format!(
                     "Mensagem UID {} não encontrada na caixa {}",
@@ -3075,10 +3189,13 @@ impl MailBackend for MaildirBackend {
         Self::invalidate_cache_static(&src_dir);
         Self::invalidate_cache_static(&dest_dir);
 
+        let dest_canonical = Self::canonical_mailbox_name(dest_box);
         if let Some(ref store) = self.sqlite_index {
-            let _ = store.remove_document(src_box, uid);
-            if !dest_box.eq_ignore_ascii_case("Trash")
-                && let Ok(bytes) = std::fs::read(&target_path)
+            let _ = store.remove_document(&Self::canonical_mailbox_name(src_box), uid);
+            // #313: todo destino entra no índice, inclusive a lixeira —
+            // com a listagem servida do índice, pular a lixeira faria a
+            // mensagem movida sumir da caixa até a próxima ingestão.
+            if let Ok(bytes) = std::fs::read(&target_path)
                 && let Some(parsed) = MessageParser::default().parse_headers(&bytes)
             {
                 let (prefix_to_uid, _) = self.load_uid_maps(&dest_dir);
@@ -3105,13 +3222,15 @@ impl MailBackend for MaildirBackend {
                 );
                 let doc = lauda_index::IndexedDoc {
                     uid: dest_uid,
-                    mailbox: dest_box.to_string(),
+                    mailbox: dest_canonical.clone(),
                     sender,
                     subject,
                     date,
-                    is_read: true,
-                    is_flagged: false,
-                    has_attachments: false,
+                    // #313: flags reais da origem — gravar fixos aqui foi
+                    // o que divergiu o índice do disco nas movidas.
+                    is_read: src_is_read,
+                    is_flagged: src_is_flagged,
+                    has_attachments: Self::has_attachments_heuristic(&parsed),
                     subject_terms: std::collections::HashSet::new(),
                     sender_terms: std::collections::HashSet::new(),
                     term_frequencies: std::collections::HashMap::new(),
@@ -3121,18 +3240,23 @@ impl MailBackend for MaildirBackend {
                     segment_embeddings: Vec::new(),
                 };
                 let _ = store.save_document_full(
-                    dest_box,
+                    &dest_canonical,
                     &doc,
                     0,
                     Self::has_autocrypt_header(&parsed),
                 );
                 let _ = store.save_thread_metadata(
-                    dest_box,
+                    &dest_canonical,
                     dest_uid,
                     mid.as_deref(),
                     irt.as_deref(),
                     &refs,
                     &tid,
+                );
+                let _ = store.save_crypto_metadata(
+                    &dest_canonical,
+                    dest_uid,
+                    Self::extract_crypto_meta_from_headers(&parsed).as_ref(),
                 );
             }
         }
@@ -3605,5 +3729,67 @@ impl MaildirBackend {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests_313 {
+    use super::*;
+
+    /// #313, fase 7: o reparo de flags da reconciliação conserta no
+    /// índice as flags que divergem dos nomes de arquivo (a divergência
+    /// clássica dos documentos movidos). Sem o reparo, a listagem — que
+    /// lê o índice — mostraria as flags erradas.
+    #[test]
+    fn reparo_de_flags_conserta_divergencia_do_indice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().to_path_buf();
+        std::fs::create_dir_all(base.join("cur")).unwrap();
+        std::fs::create_dir_all(base.join("new")).unwrap();
+        std::fs::write(
+            base.join("cur").join("1728000001.M1P1.test:2,SF"),
+            "From: a@2lp.in\nSubject: X\n\ncorpo\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("dovecot-uidlist"),
+            "3 V1728000000 N100 Gabcdef\n100 :1728000001.M1P1.test\n",
+        )
+        .unwrap();
+        let backend = MaildirBackend::new(&base);
+        let store = SqliteIndexStore::open(base.join(".lauda_index.db")).unwrap();
+        let doc = lauda_index::IndexedDoc {
+            uid: 100,
+            mailbox: "INBOX".to_string(),
+            sender: "a@2lp.in".to_string(),
+            subject: "X".to_string(),
+            date: "2026-10-05T12:00:00Z".to_string(),
+            is_read: false,
+            is_flagged: false,
+            has_attachments: false,
+            subject_terms: Default::default(),
+            sender_terms: Default::default(),
+            term_frequencies: Default::default(),
+            doc_len: 0,
+            recipients_to: "l@lohn.in".to_string(),
+            recipients_cc: String::new(),
+            segment_embeddings: Vec::new(),
+        };
+        store.save_document_full("INBOX", &doc, 0, false).unwrap();
+
+        backend.repair_flags_for_box(&store, "INBOX", &base);
+
+        let rows = store.list_envelopes("INBOX", None, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_read, "S do nome de arquivo vira is_read");
+        assert!(rows[0].is_flagged, "F do nome de arquivo vira is_flagged");
+
+        // O retorno da store conta as linhas reparadas: divergindo de
+        // novo, repara 1; convergido, 0.
+        store.save_document_full("INBOX", &doc, 0, false).unwrap();
+        let repaired = store.repair_flags("INBOX", &[(100, true, true)]).unwrap();
+        assert_eq!(repaired, 1);
+        let repaired = store.repair_flags("INBOX", &[(100, true, true)]).unwrap();
+        assert_eq!(repaired, 0);
     }
 }

@@ -23,6 +23,8 @@ async fn test_archive_mailbox_auto_created_and_archive_trash_semantics() {
     .unwrap();
 
     let backend = MaildirBackend::new(base);
+    // #313: a listagem lê o índice — a fixture ingere antes de listar.
+    backend.sync_all_mailboxes_once().await;
 
     // 1. Archive e Trash devem existir automaticamente no disco e na API
     assert!(base.join(".Archive/cur").is_dir());

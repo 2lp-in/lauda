@@ -19,7 +19,7 @@ fn uidlist(dir: &std::path::Path, entries: &[(u32, &str)]) {
     std::fs::write(dir.join("dovecot-uidlist"), s).unwrap();
 }
 
-fn backend_two_boxes() -> (tempfile::TempDir, MaildirBackend) {
+async fn backend_two_boxes() -> (tempfile::TempDir, MaildirBackend) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
 
@@ -43,12 +43,14 @@ fn backend_two_boxes() -> (tempfile::TempDir, MaildirBackend) {
 
     let backend = MaildirBackend::new(&root);
     backend.add_user("lumen", "senha-ficticia-de-teste");
+    // #313: a listagem lê o índice — a fixture ingere antes de listar.
+    backend.sync_all_mailboxes_once().await;
     (tmp, backend)
 }
 
 #[tokio::test]
 async fn all_mailbox_appears_in_listing_with_summed_totals() {
-    let (_tmp, backend) = backend_two_boxes();
+    let (_tmp, backend) = backend_two_boxes().await;
 
     let mailboxes = backend.list_mailboxes("lumen").await.unwrap();
     let all = mailboxes
@@ -68,7 +70,7 @@ async fn all_mailbox_appears_in_listing_with_summed_totals() {
 
 #[tokio::test]
 async fn all_mailbox_aggregates_messages_sorted_by_date_with_origin() {
-    let (_tmp, backend) = backend_two_boxes();
+    let (_tmp, backend) = backend_two_boxes().await;
 
     let messages = backend
         .list_messages("lumen", "All", None, None)
@@ -93,7 +95,7 @@ async fn all_mailbox_aggregates_messages_sorted_by_date_with_origin() {
 
 #[tokio::test]
 async fn all_mailbox_creates_no_folder_on_disk() {
-    let (tmp, backend) = backend_two_boxes();
+    let (tmp, backend) = backend_two_boxes().await;
 
     let _ = backend.list_mailboxes("lumen").await.unwrap();
     let _ = backend

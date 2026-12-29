@@ -106,7 +106,7 @@ async fn test_threads_grouping_backfill_move_and_chained_reply() {
     // Forca indexacao inicial + backfill
     backend.sync_all_mailboxes_once().await;
 
-    let app = app_router(backend, TEST_SECRET);
+    let app = app_router(backend.clone(), TEST_SECRET);
     let jwt = login(&app).await;
 
     // 1. GET /messages traz thread_id e message_id iguais para root e reply
@@ -212,6 +212,8 @@ async fn test_threads_grouping_backfill_move_and_chained_reply() {
         .unwrap();
     let compose_resp = app.clone().oneshot(compose_req).await.unwrap();
     assert_eq!(compose_resp.status(), StatusCode::CREATED);
+    // #313: a cópia em Sent aparece na listagem depois da ingestão.
+    backend.sync_all_mailboxes_once().await;
     let composed: ComposeResponse =
         serde_json::from_slice(&compose_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
@@ -265,7 +267,8 @@ async fn test_get_thread_finds_sent_only_thread_when_inbox_indexed() {
     // Indexa a INBOX (indice nao vazio, como em producao)
     backend.sync_all_mailboxes_once().await;
 
-    // Mensagem so na Sent, gravada depois da indexacao: fora do indice
+    // Mensagem so na Sent, gravada depois da primeira indexacao:
+    // ingere de novo (#313: a listagem lê o índice, não o disco).
     let sent_dir = base.join(".Sent");
     let sent_eml = "From: lumen@2lp.in\nTo: bob@2lp.in\nSubject: So na Sent\nMessage-ID: <sent-1@2lp.in>\nDate: Mon, 01 Dec 2026 12:00:00 +0000\n\nMensagem enviada.\n";
     fs::write(sent_dir.join("cur/2001.mail:2,S"), sent_eml).unwrap();
@@ -274,6 +277,7 @@ async fn test_get_thread_finds_sent_only_thread_when_inbox_indexed() {
         "3 V1700000000 N2002\n2001 :2001.mail\n",
     )
     .unwrap();
+    backend.sync_all_mailboxes_once().await;
 
     let app = app_router(backend, TEST_SECRET);
     let jwt = login(&app).await;
