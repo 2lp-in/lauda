@@ -817,3 +817,124 @@ async fn visao_inicial_do_job_carrega_a_caixa() {
     assert_eq!(view.status, RuleApplyStatus::Finished);
     assert_eq!(view.report.processadas, 3);
 }
+
+// ---------- Coleta em chamada única (#314) ----------
+
+/// Espião: delega tudo ao backend interno e conta as chamadas de
+/// `list_messages`.
+struct CountingBackend {
+    inner: Arc<dyn MailBackend>,
+    list_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl MailBackend for CountingBackend {
+    async fn authenticate(&self, u: &str, p: &str) -> Result<(), BackendError> {
+        self.inner.authenticate(u, p).await
+    }
+    async fn list_mailboxes(&self, u: &str) -> Result<Vec<MailboxInfo>, BackendError> {
+        self.inner.list_mailboxes(u).await
+    }
+    async fn list_messages(
+        &self,
+        u: &str,
+        m: &str,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Vec<MessageEnvelope>, BackendError> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_messages(u, m, limit, offset).await
+    }
+    async fn get_message(&self, u: &str, m: &str, uid: u32) -> Result<Message, BackendError> {
+        self.inner.get_message(u, m, uid).await
+    }
+    async fn send_message(
+        &self,
+        u: &str,
+        form: &ComposeForm,
+    ) -> Result<ComposeResponse, BackendError> {
+        self.inner.send_message(u, form).await
+    }
+    async fn mark_message_read(
+        &self,
+        u: &str,
+        m: &str,
+        uid: u32,
+        read: bool,
+    ) -> Result<(), BackendError> {
+        self.inner.mark_message_read(u, m, uid, read).await
+    }
+    async fn delete_message(&self, u: &str, m: &str, uid: u32) -> Result<(), BackendError> {
+        self.inner.delete_message(u, m, uid).await
+    }
+    async fn mark_message_flagged(
+        &self,
+        u: &str,
+        m: &str,
+        uid: u32,
+        flagged: bool,
+    ) -> Result<(), BackendError> {
+        self.inner.mark_message_flagged(u, m, uid, flagged).await
+    }
+    async fn move_message(
+        &self,
+        u: &str,
+        src: &str,
+        dest: &str,
+        uid: u32,
+    ) -> Result<(), BackendError> {
+        self.inner.move_message(u, src, dest, uid).await
+    }
+    async fn get_attachment(
+        &self,
+        u: &str,
+        m: &str,
+        uid: u32,
+        id: usize,
+    ) -> Result<(String, String, Vec<u8>), BackendError> {
+        self.inner.get_attachment(u, m, uid, id).await
+    }
+    async fn list_contacts(&self, u: &str) -> Result<Vec<lauda_types::ContactInfo>, BackendError> {
+        self.inner.list_contacts(u).await
+    }
+    async fn search_messages(
+        &self,
+        u: &str,
+        m: &str,
+        q: &str,
+    ) -> Result<SearchResult, BackendError> {
+        self.inner.search_messages(u, m, q).await
+    }
+    async fn get_sieve_script(&self, u: &str) -> Result<String, BackendError> {
+        self.inner.get_sieve_script(u).await
+    }
+    async fn put_sieve_script(&self, u: &str, s: &str) -> Result<(), BackendError> {
+        self.inner.put_sieve_script(u, s).await
+    }
+}
+
+#[tokio::test]
+async fn previa_coleta_a_caixa_numa_chamada_so() {
+    // #314: a coleta dos envelopes é UMA chamada de listagem, qualquer
+    // que seja o tamanho da caixa — 501 mensagens (mais que a antiga
+    // página de 500) chegam inteiras e os contadores não mudam.
+    let inner: Arc<dyn MailBackend> = memoria_com_mensagens(501);
+    inner
+        .put_sieve_script("lumen", SCRIPT_PROJETOS)
+        .await
+        .unwrap();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let backend = CountingBackend {
+        inner,
+        list_calls: list_calls.clone(),
+    };
+
+    let preview = preview_rule_apply(&backend, "lumen", "INBOX").await.unwrap();
+    assert_eq!(preview.total_varridas, 501);
+    assert_eq!(preview.sem_regra, 501);
+    assert_eq!(
+        list_calls.load(Ordering::SeqCst),
+        1,
+        "a coleta faz exatamente uma chamada de listagem"
+    );
+}
