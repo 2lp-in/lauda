@@ -21,7 +21,7 @@ fn uidlist(dir: &std::path::Path, entries: &[(u32, &str)]) {
 
 /// Colisão deliberada: uid 100 existe na INBOX e na Sent, com assuntos
 /// diferentes. A Sent tem ainda a uid 200, única.
-fn setup_collision() -> (tempfile::TempDir, MaildirBackend) {
+async fn setup_collision() -> (tempfile::TempDir, MaildirBackend) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
 
@@ -42,6 +42,8 @@ fn setup_collision() -> (tempfile::TempDir, MaildirBackend) {
 
     let backend = MaildirBackend::new(&root);
     backend.add_user("lumen", "senha-ficticia-de-teste");
+    // #313: as ações resolvem caixas pelo índice — ingere antes.
+    backend.sync_all_mailboxes_once().await;
     (tmp, backend)
 }
 
@@ -58,7 +60,7 @@ async fn is_read(backend: &MaildirBackend, mailbox: &str, uid: u32) -> bool {
 
 #[tokio::test]
 async fn action_addressed_to_origin_box_hits_only_that_message() {
-    let (_tmp, backend) = setup_collision();
+    let (_tmp, backend) = setup_collision().await;
 
     // Marcar lida a uid 100 endereçada à Sent: só a da Sent muda.
     backend
@@ -78,7 +80,7 @@ async fn action_addressed_to_origin_box_hits_only_that_message() {
 
 #[tokio::test]
 async fn action_via_all_with_colliding_uid_fails_without_touching_anything() {
-    let (_tmp, backend) = setup_collision();
+    let (_tmp, backend) = setup_collision().await;
 
     let err = backend
         .mark_message_read("lumen", "All", 100, true)
@@ -109,7 +111,7 @@ async fn action_via_all_with_colliding_uid_fails_without_touching_anything() {
 
 #[tokio::test]
 async fn action_via_all_with_unique_uid_resolves_to_its_box() {
-    let (_tmp, backend) = setup_collision();
+    let (_tmp, backend) = setup_collision().await;
 
     // uid 200 só existe na Sent: abrir e marcar via All resolve para ela.
     let msg = backend.get_message("lumen", "All", 200).await.unwrap();

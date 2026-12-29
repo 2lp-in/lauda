@@ -109,6 +109,7 @@ async fn maildir_previa_conta_sem_mover_nada() {
         .put_sieve_script("lumen", SCRIPT_COMPLETO)
         .await
         .unwrap();
+    backend.sync_all_mailboxes_once().await;
 
     let preview = preview_rule_apply(&backend, "lumen", "INBOX")
         .await
@@ -159,6 +160,7 @@ async fn maildir_aplicacao_move_descarta_e_relata_igual_a_previa() {
         .put_sieve_script("lumen", SCRIPT_COMPLETO)
         .await
         .unwrap();
+    backend.sync_all_mailboxes_once().await;
 
     let preview = preview_rule_apply(backend.as_ref(), "lumen", "INBOX")
         .await
@@ -312,7 +314,8 @@ impl MailBackend for GatedBackend {
 #[tokio::test]
 async fn interrupcao_no_meio_deixa_estado_consistente_e_relatorio_parcial() {
     let tmp = tempfile::tempdir().unwrap();
-    let inner: Arc<dyn MailBackend> = Arc::new(maildir_backend(&tmp));
+    let concrete = Arc::new(maildir_backend(&tmp));
+    let inner: Arc<dyn MailBackend> = concrete.clone();
     let msgs: Vec<(u32, &str, &str)> = (1..=10)
         .map(|i| (i, "chefe@example.com", "Relatório"))
         .collect();
@@ -321,6 +324,7 @@ async fn interrupcao_no_meio_deixa_estado_consistente_e_relatorio_parcial() {
         .put_sieve_script("lumen", SCRIPT_PROJETOS)
         .await
         .unwrap();
+    concrete.sync_all_mailboxes_once().await;
 
     // Portão fechado (0 permissões): 3 movimentações andam livres,
     // a 4ª começa e trava no portão até o teste liberar.
@@ -678,7 +682,8 @@ async fn aplicacao_marca_lida_no_backend() {
 #[tokio::test]
 async fn jobs_de_outra_caixa_ou_usuaria_nao_conflitam() {
     let tmp = tempfile::tempdir().unwrap();
-    let inner: Arc<dyn MailBackend> = Arc::new(maildir_backend(&tmp));
+    let concrete = Arc::new(maildir_backend(&tmp));
+    let inner: Arc<dyn MailBackend> = concrete.clone();
     let msgs: Vec<(u32, &str, &str)> = (1..=10)
         .map(|i| (i, "chefe@example.com", "Relatório"))
         .collect();
@@ -687,6 +692,7 @@ async fn jobs_de_outra_caixa_ou_usuaria_nao_conflitam() {
         .put_sieve_script("lumen", SCRIPT_PROJETOS)
         .await
         .unwrap();
+    concrete.sync_all_mailboxes_once().await;
 
     let permits = Arc::new(Semaphore::new(0));
     let moves_started = Arc::new(AtomicUsize::new(0));
@@ -730,7 +736,8 @@ async fn jobs_de_outra_caixa_ou_usuaria_nao_conflitam() {
 #[tokio::test]
 async fn cancelamento_de_outra_usuaria_e_recusado() {
     let tmp = tempfile::tempdir().unwrap();
-    let inner: Arc<dyn MailBackend> = Arc::new(maildir_backend(&tmp));
+    let concrete = Arc::new(maildir_backend(&tmp));
+    let inner: Arc<dyn MailBackend> = concrete.clone();
     let msgs: Vec<(u32, &str, &str)> = (1..=10)
         .map(|i| (i, "chefe@example.com", "Relatório"))
         .collect();
@@ -739,6 +746,7 @@ async fn cancelamento_de_outra_usuaria_e_recusado() {
         .put_sieve_script("lumen", SCRIPT_PROJETOS)
         .await
         .unwrap();
+    concrete.sync_all_mailboxes_once().await;
 
     let permits = Arc::new(Semaphore::new(0));
     let moves_started = Arc::new(AtomicUsize::new(0));
@@ -774,7 +782,8 @@ async fn visao_inicial_do_job_carrega_a_caixa() {
     // relatório da execução: a visão é a inicial, criada no start —
     // e ela já carrega a caixa (mutante: apagar o campo mailbox).
     let tmp = tempfile::tempdir().unwrap();
-    let inner: Arc<dyn MailBackend> = Arc::new(maildir_backend(&tmp));
+    let concrete = Arc::new(maildir_backend(&tmp));
+    let inner: Arc<dyn MailBackend> = concrete.clone();
     let msgs: Vec<(u32, &str, &str)> = (1..=3)
         .map(|i| (i, "chefe@example.com", "Relatório"))
         .collect();
@@ -783,6 +792,7 @@ async fn visao_inicial_do_job_carrega_a_caixa() {
         .put_sieve_script("lumen", SCRIPT_PROJETOS)
         .await
         .unwrap();
+    concrete.sync_all_mailboxes_once().await;
 
     let script_gate = Arc::new(Semaphore::new(0));
     let permits = Arc::new(Semaphore::new(0));

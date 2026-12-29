@@ -21,6 +21,8 @@ async fn test_maildir_backend_read_mailboxes_and_messages() {
 
     let backend = MaildirBackend::new(root);
     backend.add_user("lumen", "senha-ficticia-de-teste");
+    // #313: a listagem lê o índice — a fixture ingere antes de listar.
+    backend.sync_all_mailboxes_once().await;
 
     // Autenticação
     assert!(
@@ -146,6 +148,7 @@ async fn test_hermetic_maildir_lifecycle() {
 
     let backend = MaildirBackend::with_smtp_endpoint(root, "127.0.0.1", smtp_port);
     backend.add_user("testuser", "senha-ficticia-de-teste");
+    backend.sync_all_mailboxes_once().await;
 
     // 1. Listar caixas
     let boxes = backend.list_mailboxes("testuser").await.unwrap();
@@ -195,6 +198,8 @@ async fn test_hermetic_maildir_lifecycle() {
         ..Default::default()
     };
     backend.send_message("testuser", &compose).await.unwrap();
+    // O envio grava o arquivo em Sent; a listagem lê o índice (#313).
+    backend.sync_all_mailboxes_once().await;
     let sent_msgs = backend
         .list_messages("testuser", "Sent", None, None)
         .await
@@ -278,6 +283,7 @@ SGVsbG8gTGF1ZGEh\n\
             .with_embedding_provider(lauda_index::DynamicEmbeddingProvider::new_fallback()),
     );
     backend.add_user("testuser", "senha-ficticia-de-teste");
+    backend.sync_all_mailboxes_once().await;
 
     // 1. Obter detalhes e verificar anexo e CC
     let full = backend.get_message("testuser", "INBOX", 200).await.unwrap();
@@ -360,10 +366,19 @@ SGVsbG8gTGF1ZGEh\n\
         .send_message("testuser", &compose_with_att)
         .await
         .unwrap();
-    let sent_msgs = backend
-        .list_messages("testuser", "Sent", None, None)
-        .await
-        .unwrap();
+    // A listagem lê o índice (#313): o indexador contínuo (passo 5)
+    // ingere a Sent com fidelidade completa (anexo incluso).
+    let mut sent_msgs = Vec::new();
+    for _ in 0..40 {
+        sent_msgs = backend
+            .list_messages("testuser", "Sent", None, None)
+            .await
+            .unwrap();
+        if sent_msgs.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(sent_msgs.len(), 1);
     assert_eq!(sent_msgs[0].subject, "Contrato Assinado");
     assert!(sent_msgs[0].has_attachments);
@@ -401,6 +416,7 @@ async fn test_dovecot_maildir_flag_parsing_with_size_metadata() {
 
     let backend = MaildirBackend::new(root);
     backend.add_user("testuser", "senha-ficticia-de-teste");
+    backend.sync_all_mailboxes_once().await;
 
     // Verificar contagem de mailboxes
     let boxes = backend.list_mailboxes("testuser").await.unwrap();
@@ -535,7 +551,7 @@ async fn test_maildir_txt_auto_falls_back_to_plain_when_no_html() {
 }
 
 #[tokio::test]
-async fn test_maildir_pagination_and_mtime_sorting() {
+async fn test_maildir_pagination_and_uid_sorting() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
 
@@ -545,7 +561,8 @@ async fn test_maildir_pagination_and_mtime_sorting() {
     let backend = MaildirBackend::new(root);
     backend.add_user("lumen", "senha-ficticia-de-teste");
 
-    // Criar 4 mensagens com mtimes distintos
+    // Criar 4 mensagens com mtimes distintos (o mtime era a ordem do
+    // caminho de disco; o contrato do #313 ordena por uid DESC)
     let base_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1700000000);
     for i in 1..=4 {
         let filename = format!("170000000{i}.M123P456.test:2,S");
@@ -560,7 +577,13 @@ async fn test_maildir_pagination_and_mtime_sorting() {
         file.set_times(times).unwrap();
     }
 
-    // Página 1: limit 2, offset 0 -> deve retornar msg 4 e msg 3 (mtimes mais recentes)
+    // UIDs crescem com a numeração da mensagem: a ordem do índice
+    // (uid DESC) devolve 4, 3, 2, 1.
+    let uidlist = "3 V1728000000 N100 Gabcdef\n101 :1700000001.M123P456.test\n102 :1700000002.M123P456.test\n103 :1700000003.M123P456.test\n104 :1700000004.M123P456.test\n";
+    std::fs::write(root.join("dovecot-uidlist"), uidlist).unwrap();
+    backend.sync_all_mailboxes_once().await;
+
+    // Página 1: limit 2, offset 0 -> deve retornar msg 4 e msg 3
     let p1 = backend
         .list_messages("lumen", "INBOX", Some(2), Some(0))
         .await
@@ -599,6 +622,7 @@ async fn test_maildir_dovecot_uidlist_with_size_suffixes_and_perf() {
 
     let backend = MaildirBackend::new(root);
     backend.add_user("lumen", "senha-ficticia-de-teste");
+    backend.sync_all_mailboxes_once().await;
 
     let messages = backend
         .list_messages("lumen", "INBOX", None, None)
@@ -666,6 +690,9 @@ async fn test_maildir_large_volume_perf() {
 
     let backend = MaildirBackend::new(root);
     backend.add_user("lumen", "senha-ficticia-de-teste");
+    // A ingestão é o caminho caro e fica fora da medição: o que o
+    // #313 garante rápido é a listagem servida do índice.
+    backend.sync_all_mailboxes_once().await;
 
     let start = std::time::Instant::now();
     let messages = backend
@@ -736,14 +763,16 @@ async fn test_maildir_search_does_not_perform_blocking_reconcile() {
         "Sem documentos indexados, a busca deve retornar vazia sem erro"
     );
 
-    // Valida busca com query vazia (listagem direta de mensagens sem reconciliar)
+    // Valida busca com query vazia: depois da ingestão (que é da
+    // indexação, nunca da busca), ela lista os envelopes do índice.
+    backend.sync_all_mailboxes_once().await;
     let empty_search_res = backend.search_messages("lumen", "INBOX", "").await;
     assert!(empty_search_res.is_ok());
     let empty_res = empty_search_res.unwrap();
     assert_eq!(
         empty_res.messages.len(),
         1,
-        "Busca vazia deve listar os envelopes físicos disponíveis"
+        "Busca vazia deve listar os envelopes indexados"
     );
 }
 

@@ -144,6 +144,33 @@ async fn test_rename_preserves_messages_and_uids() {
     let backend = maildir_backend(&tmp);
     backend.create_mailbox("lumen", "Projetos").await.unwrap();
     drop_message(tmp.path(), ".Projetos", 555, "1728000999.M1P1.test:2,S");
+    // #313: a listagem lê o índice e o rename renomeia documentos
+    // indexados — a fixture registra o documento da caixa customizada
+    // direto na store (a ingestão de caixa customizada é do watcher).
+    {
+        let store = lauda_server::adapters::sqlite_index::SqliteIndexStore::open(
+            tmp.path().join(".lauda_index.db"),
+        )
+        .unwrap();
+        let doc = lauda_index::IndexedDoc {
+            uid: 555,
+            mailbox: "Projetos".to_string(),
+            sender: "remetente@2lp.in".to_string(),
+            subject: "Teste 221".to_string(),
+            date: "2026-10-05T12:00:00Z".to_string(),
+            is_read: true,
+            is_flagged: false,
+            has_attachments: false,
+            subject_terms: Default::default(),
+            sender_terms: Default::default(),
+            term_frequencies: Default::default(),
+            doc_len: 0,
+            recipients_to: "dest@2lp.in".to_string(),
+            recipients_cc: String::new(),
+            segment_embeddings: Vec::new(),
+        };
+        store.save_document_full("Projetos", &doc, 0, false).unwrap();
+    }
 
     let outcome = backend
         .rename_mailbox("lumen", "Projetos", "Trabalho")
