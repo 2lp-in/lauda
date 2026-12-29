@@ -139,6 +139,59 @@ fn move_document_outra_caixa_mesmo_uid_apaga_a_origem() {
     assert_eq!(destino[0].uid, 7);
 }
 
+fn doc_dim(uid: u32, mailbox: &str, dim: usize) -> IndexedDoc {
+    let mut d = doc(uid, mailbox);
+    d.segment_embeddings = vec![(SegmentKind::Body, vec![0.5; dim])];
+    d
+}
+
+#[test]
+fn move_document_troca_o_indice_quando_a_dimensao_muda() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SqliteIndexStore::open_with_max_vectors(tmp.path().join("idx.db"), 10).unwrap();
+    // Archive já tem índice vetorial de dimensão 4 com um documento.
+    store
+        .save_document_full("Archive", &doc_dim(1, "Archive", 4), 0, false)
+        .unwrap();
+    assert_eq!(store.vector_index_len("Archive"), 1);
+    // A origem carrega vetores de dimensão 2.
+    store
+        .save_document_full("INBOX", &doc_dim(7, "INBOX", 2), 0, false)
+        .unwrap();
+
+    store
+        .move_document("INBOX", 7, "Archive", &doc_dim(9, "Archive", 2), false)
+        .unwrap();
+
+    // O índice do destino foi substituído pelo da dimensão nova: só a
+    // mensagem movida está nele (inserir na dimensão velha explodiria).
+    assert_eq!(store.vector_index_len("Archive"), 1);
+    assert_eq!(store.vector_index_len("INBOX"), 0);
+}
+
+#[test]
+fn move_document_respeita_o_teto_do_indice_vetorial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SqliteIndexStore::open_with_max_vectors(tmp.path().join("idx.db"), 1).unwrap();
+    store
+        .save_document_full("Archive", &doc(1, "Archive"), 0, false)
+        .unwrap();
+    assert_eq!(store.vector_index_len("Archive"), 1, "teto de 1 atingido");
+    store
+        .save_document_full("INBOX", &doc(7, "INBOX"), 0, false)
+        .unwrap();
+
+    store
+        .move_document("INBOX", 7, "Archive", &doc(9, "Archive"), false)
+        .unwrap();
+
+    assert_eq!(
+        store.vector_index_len("Archive"),
+        1,
+        "com o teto cheio, o vetor movido não entra"
+    );
+}
+
 #[test]
 fn move_document_alimenta_o_indice_vetorial_em_ram() {
     let tmp = tempfile::tempdir().unwrap();
