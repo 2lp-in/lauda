@@ -9,7 +9,14 @@ use std::time::Duration;
 use lauda_server::adapters::MaildirBackend;
 use lauda_server::domain::ports::MailBackend;
 
-fn write_msg(dir: &std::path::Path, filename: &str, from: &str, subject: &str, body: &str, date: &str) {
+fn write_msg(
+    dir: &std::path::Path,
+    filename: &str,
+    from: &str,
+    subject: &str,
+    body: &str,
+    date: &str,
+) {
     std::fs::create_dir_all(dir.join("cur")).unwrap();
     std::fs::create_dir_all(dir.join("new")).unwrap();
     std::fs::create_dir_all(dir.join("tmp")).unwrap();
@@ -100,7 +107,13 @@ async fn busca_global_encontra_remetente_em_pasta_customizada() {
         1,
         "a busca global encontra o remetente na pasta customizada"
     );
-    assert_eq!(global.messages[0].uid, 100);
+    // A uid muda na caixa de destino (uid é por caixa); quem identifica
+    // a mensagem aqui é o remetente.
+    assert!(
+        global.messages[0].sender.contains("noreply@codeberg.org"),
+        "a mensagem achada é a do codeberg: {}",
+        global.messages[0].sender
+    );
 
     // Controle 2: o remetente da INBOX segue achado na global.
     let global_inbox = backend

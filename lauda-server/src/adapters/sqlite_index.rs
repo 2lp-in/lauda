@@ -1131,6 +1131,21 @@ impl SqliteIndexStore {
     }
 
     /// Obtém o status de sincronização da caixa postal comparando com o total físico de mensagens.
+    /// Caixas que o índice realmente tem (nomes distintos em
+    /// `indexed_documents`): é o universo de caixas que a busca pode
+    /// servir — pastas customizadas incluídas (#316, regra do #315).
+    pub fn indexed_mailboxes(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT mailbox FROM indexed_documents ORDER BY mailbox")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn get_sync_status(
         &self,
         mailbox: &str,

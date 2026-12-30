@@ -3384,25 +3384,43 @@ impl MailBackend for MaildirBackend {
         // Executa a busca por caixa (o índice é unificado, mas o ranking é
         // calculado por caixa), etiqueta a origem e funde por data.
         if is_virtual_all_mailbox(mailbox) || !in_targets.is_empty() {
-            let present = self.present_indexed_mailboxes();
-            let boxes: Vec<&str> = if in_targets.is_empty() {
-                present.clone()
+            // O universo da busca global é o que o índice tem (#316,
+            // regra do #315): as caixas padrão presentes MAIS as caixas
+            // distintas do índice — pastas customizadas incluídas. A
+            // lista fixa sozinha deixava as Forjas/* invisíveis pra
+            // qualquer busca global.
+            let mut universe: Vec<String> = self
+                .present_indexed_mailboxes()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            if let Some(ref store) = self.sqlite_index
+                && let Ok(indexed) = store.indexed_mailboxes()
+            {
+                for name in indexed {
+                    if !universe.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+                        universe.push(name);
+                    }
+                }
+            }
+            let boxes: Vec<String> = if in_targets.is_empty() {
+                universe.clone()
             } else {
                 // in: manda na seleção: cada alvo nomeia uma caixa real
                 // (ou "all" = todas). Alvo desconhecido/ausente não entra —
                 // se nenhum entrar, o resultado é vazio, sem cair em outra.
-                let mut selected: Vec<&str> = Vec::new();
+                let mut selected: Vec<String> = Vec::new();
                 for target in &in_targets {
                     if is_virtual_all_mailbox(target) {
-                        for b in &present {
+                        for b in &universe {
                             if !selected.contains(b) {
-                                selected.push(b);
+                                selected.push(b.clone());
                             }
                         }
-                    } else if let Some(b) = present.iter().find(|b| b.eq_ignore_ascii_case(target))
+                    } else if let Some(b) = universe.iter().find(|b| b.eq_ignore_ascii_case(target))
                         && !selected.contains(b)
                     {
-                        selected.push(b);
+                        selected.push(b.clone());
                     }
                 }
                 selected
@@ -3411,7 +3429,7 @@ impl MailBackend for MaildirBackend {
             let mut messages: Vec<MessageEnvelope> = Vec::new();
             let mut indexed_total: u64 = 0;
             let mut grand_total: u64 = 0;
-            for real_box in boxes {
+            for real_box in &boxes {
                 let res = self
                     .search_messages_single_box(username, real_box, &effective_query)
                     .await?;
