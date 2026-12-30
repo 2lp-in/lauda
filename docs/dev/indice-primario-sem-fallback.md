@@ -18,6 +18,17 @@ construção), cai num ramo de reserva que:
 some e o custo (varredura por pedido) fica. As listagens já tratam a
 ausência do índice como erro alto desde o #313; a busca era a exceção.
 
+**Achado da prova (ph4)**: desde o #313, o ramo de reserva está
+*comportamentalmente* morto — o primeiro passo dele é `list_messages`,
+que já erra alto sem índice ("índice indisponível: listagem de mensagens
+exige o índice SQLite"). Mas o código continua lá, armado: qualquer
+mudança futura que devolva uma listagem de disco legítima a outro
+chamador revive a varredura por pedido sem ninguém perceber, e o erro
+que a busca devolve hoje nem é dela — é o da listagem. Por isso a prova
+exige o erro **da própria busca** ("índice indisponível: busca exige o
+índice SQLite"), e a correção apaga o ramo em vez de confiar na morte
+por tabela.
+
 ## Decisões
 
 1. **O ramo de reserva morre.** Sem store, `search_messages_single_box`
