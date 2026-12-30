@@ -751,9 +751,12 @@ async fn test_maildir_search_does_not_perform_blocking_reconcile() {
         budget
     );
 
-    // O status deve indicar 0 indexados e 1 total sem ter indexado inline
+    // Sem o processador de entrada ter passado, a busca não descobre o
+    // arquivo varrendo o disco: total e indexados leem 0 do índice e a
+    // busca não indexa inline (#321, regra do #315 — antes o total vinha
+    // dos mapas do disco e lia 1 aqui).
     let res = search_res.unwrap();
-    assert_eq!(res.sync_status.total_count, 1);
+    assert_eq!(res.sync_status.total_count, 0);
     assert_eq!(
         res.sync_status.indexed_count, 0,
         "Não deve indexar inline durante a busca"
@@ -762,6 +765,15 @@ async fn test_maildir_search_does_not_perform_blocking_reconcile() {
         res.messages.is_empty(),
         "Sem documentos indexados, a busca deve retornar vazia sem erro"
     );
+
+    // Depois que o processador de entrada passa (a anti-entropia da
+    // subida), o total passa a vir do inventário no índice.
+    backend.sync_all_mailboxes_once().await;
+    let res2 = backend
+        .search_messages("lumen", "INBOX", "lisiane")
+        .await
+        .expect("Busca após a ingestão");
+    assert_eq!(res2.sync_status.total_count, 1);
 
     // Valida busca com query vazia: depois da ingestão (que é da
     // indexação, nunca da busca), ela lista os envelopes do índice.

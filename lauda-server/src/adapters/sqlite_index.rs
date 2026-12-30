@@ -528,7 +528,14 @@ impl SqliteIndexStore {
              CREATE TABLE IF NOT EXISTS index_meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS maildir_files (
+                 mailbox TEXT NOT NULL,
+                 uid INTEGER NOT NULL,
+                 file_prefix TEXT NOT NULL,
+                 PRIMARY KEY (mailbox, uid)
+             );
+             CREATE INDEX IF NOT EXISTS idx_maildir_files_uid ON maildir_files(uid);",
         )?;
         Ok(())
     }
@@ -1137,6 +1144,55 @@ impl SqliteIndexStore {
         )?;
         let indexed_count = indexed_count as u64;
         Ok(MailboxSyncStatus::new(indexed_count, total_count))
+    }
+
+    /// Substitui o inventário de arquivos de uma caixa (#321): o mapa
+    /// UID→arquivo como o processador de entrada o viu por último. É a
+    /// única escrita do inventário — caminhos de consulta nunca escrevem.
+    pub fn replace_file_inventory(
+        &self,
+        mailbox: &str,
+        entries: &[(u32, String)],
+    ) -> Result<(), rusqlite::Error> {
+        let mut conn = self.write_conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM maildir_files WHERE mailbox = ?1",
+            params![mailbox],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO maildir_files (mailbox, uid, file_prefix) VALUES (?1, ?2, ?3)",
+            )?;
+            for (uid, prefix) in entries {
+                stmt.execute(params![mailbox, uid, prefix])?;
+            }
+        }
+        tx.commit()
+    }
+
+    /// Quantidade de arquivos conhecidos da caixa, pelo inventário (#321).
+    pub fn file_count(&self, mailbox: &str) -> Result<u64, rusqlite::Error> {
+        let conn = self.read_conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT count(*) FROM maildir_files WHERE mailbox = ?1",
+            params![mailbox],
+            |row| row.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Caixas em que o UID existe, pelo inventário (#321).
+    pub fn boxes_with_uid(&self, uid: u32) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.read_conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT mailbox FROM maildir_files WHERE uid = ?1 ORDER BY mailbox")?;
+        let rows = stmt.query_map(params![uid], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Realiza busca BM25 direta no banco SQLite via índice invertido relacional em sub-milissegundos.
