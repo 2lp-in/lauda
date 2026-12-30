@@ -862,14 +862,13 @@ impl MaildirBackend {
                 for mailbox in INDEXED_MAILBOXES {
                     if let Ok(dir) = self.resolve_mailbox_dir(mailbox) {
                         let (_, uid_to_prefix) = self.load_uid_maps(&dir);
-                        let active_uids: HashSet<u32> = uid_to_prefix.keys().copied().collect();
 
                         if let Some(ref store) = self.sqlite_index {
                             self.reconcile_and_index_mailbox(
                                 store,
                                 mailbox,
                                 &dir,
-                                &active_uids,
+                                &uid_to_prefix,
                                 true,
                             )
                             .await;
@@ -976,13 +975,12 @@ impl MaildirBackend {
                         for mailbox in INDEXED_MAILBOXES {
                             if let Ok(dir) = self.resolve_mailbox_dir(mailbox) {
                                 let (_, uid_to_prefix) = self.load_uid_maps(&dir);
-                                let active_uids: HashSet<u32> = uid_to_prefix.keys().copied().collect();
                                 if let Some(ref store) = self.sqlite_index {
                                     self.reconcile_and_index_mailbox(
                                         store,
                                         mailbox,
                                         &dir,
-                                        &active_uids,
+                                        &uid_to_prefix,
                                         false,
                                     )
                                     .await;
@@ -1023,19 +1021,30 @@ impl MaildirBackend {
     /// `NotFound`; mais de uma → `Conflict` (ambiguidade), porque agir na
     /// caixa errada atingiria outra mensagem com a mesma uid.
     fn resolve_unique_box_for_uid(&self, uid: u32) -> Result<String, BackendError> {
-        let mut found: Vec<&str> = Vec::new();
-        for real_box in self.present_indexed_mailboxes() {
-            let dir = self.canonical_mailbox_dir(real_box);
-            let (_, uid_to_prefix) = self.load_uid_maps(&dir);
-            if uid_to_prefix.contains_key(&uid) {
-                found.push(real_box);
+        // Com índice, a resolução UID→caixa é consulta ao inventário
+        // (#321, regra do #315) — nada de varrer os mapas de disco de
+        // todas as caixas por chamada. Sem índice, o caminho por mapas
+        // segue como estava.
+        let found: Vec<String> = if let Some(ref store) = self.sqlite_index {
+            store.boxes_with_uid(uid).map_err(|e| {
+                BackendError::Internal(format!("Falha ao resolver o UID pelo índice: {e}"))
+            })?
+        } else {
+            let mut from_disk: Vec<String> = Vec::new();
+            for real_box in self.present_indexed_mailboxes() {
+                let dir = self.canonical_mailbox_dir(real_box);
+                let (_, uid_to_prefix) = self.load_uid_maps(&dir);
+                if uid_to_prefix.contains_key(&uid) {
+                    from_disk.push(real_box.to_string());
+                }
             }
-        }
+            from_disk
+        };
         match found.len() {
             0 => Err(BackendError::NotFound(format!(
                 "Mensagem uid {uid} não encontrada em nenhuma caixa"
             ))),
-            1 => Ok(found[0].to_string()),
+            1 => Ok(found[0].clone()),
             _ => Err(BackendError::Conflict(format!(
                 "UID {uid} existe em mais de uma caixa ({}); informe a caixa de origem",
                 found.join(", ")
@@ -1988,14 +1997,23 @@ impl MaildirBackend {
         store: &SqliteIndexStore,
         mailbox: &str,
         dir: &Path,
-        active_uids: &HashSet<u32>,
+        uid_to_prefix: &HashMap<u32, String>,
         sleep_between_chunks: bool,
     ) {
         let Ok(_reconcile_guard) = self.reconcile_lock.try_lock() else {
             return;
         };
 
-        let Ok(mut reconcile) = store.reconcile_mailbox(mailbox, active_uids) else {
+        // Inventário de arquivos no índice (#321): o processador de
+        // entrada é quem escreve — as consultas leem dele, nunca do disco.
+        let inventory: Vec<(u32, String)> = uid_to_prefix
+            .iter()
+            .map(|(uid, prefix)| (*uid, prefix.clone()))
+            .collect();
+        let _ = store.replace_file_inventory(mailbox, &inventory);
+
+        let active_uids: HashSet<u32> = uid_to_prefix.keys().copied().collect();
+        let Ok(mut reconcile) = store.reconcile_mailbox(mailbox, &active_uids) else {
             return;
         };
 
@@ -2104,6 +2122,13 @@ impl MaildirBackend {
                 continue;
             }
             let (prefix_to_uid, _) = self.load_uid_maps(&dir);
+            // Inventário no índice (#321): a anti-entropia também é
+            // processador de entrada — o inventário sai daqui fresco.
+            let inventory: Vec<(u32, String)> = prefix_to_uid
+                .iter()
+                .map(|(prefix, uid)| (*uid, prefix.clone()))
+                .collect();
+            let _ = store.replace_file_inventory(box_name, &inventory);
             let mut fallback_uid = 0u32;
             for sub in ["cur", "new"] {
                 let sub_dir = dir.join(sub);
@@ -2200,10 +2225,12 @@ impl MaildirBackend {
         query: &str,
     ) -> Result<SearchResult, BackendError> {
         if let Some(ref store) = self.sqlite_index {
-            let dir = self.resolve_mailbox_dir(mailbox)?;
-            let (_, uid_to_prefix) = self.load_uid_maps(&dir);
-            let active_uids: HashSet<u32> = uid_to_prefix.keys().copied().collect();
-            let total_count = active_uids.len() as u64;
+            // Total pelo inventário do índice (#321, regra do #315): a
+            // busca não lê mapas do disco por consulta — quem alimenta o
+            // inventário é o processador de entrada.
+            let total_count = store.file_count(mailbox).map_err(|e| {
+                BackendError::Internal(format!("Falha ao ler o inventário do índice: {e}"))
+            })?;
 
             // Busca puramente de leitura instantânea no índice SQLite (sem travar em reconciliações síncronas)
             let sync_status = store
