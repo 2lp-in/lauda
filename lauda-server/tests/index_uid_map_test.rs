@@ -110,6 +110,23 @@ async fn busca_serve_total_do_indice_mesmo_sem_arquivos() {
 }
 
 #[tokio::test]
+async fn resolve_uid_inexistente_segue_nao_encontrado() {
+    let (_tmp, backend) = setup_indexed_backend().await;
+
+    // UID que não existe em caixa nenhuma: a resolução pelo índice
+    // responde "nenhuma caixa" (NotFound), nunca conflito nem sucesso.
+    let erro = backend
+        .get_message("lumen", "All", 999)
+        .await
+        .expect_err("uid inexistente não resolve");
+    let texto = erro.to_string();
+    assert!(
+        texto.contains("nenhuma caixa"),
+        "uid ausente do inventário é não-encontrado; erro: {texto}"
+    );
+}
+
+#[tokio::test]
 async fn resolve_uid_pelo_indice_mesmo_sem_arquivos() {
     let (tmp, backend) = setup_indexed_backend().await;
     let root = tmp.path().to_path_buf();
